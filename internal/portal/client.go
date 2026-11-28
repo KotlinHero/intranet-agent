@@ -1,0 +1,176 @@
+// Package portal 是门户 API 的客户端。
+//
+// 认证：Cloudflare Access Service Token（CF-Access-Client-Id / CF-Access-Client-Secret），
+// 由 Cloudflare 边缘校验；portal 侧再校验一次 X-Agent-Token 兜底。
+//
+// 契约见 intranet-portal/docs/API.md。
+package portal
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"time"
+)
+
+// Client 是极简的门户客户端（只用标准库）。
+type Client struct {
+	Base     string // https://intranet.example.com
+	ClientID string // CF-Access-Client-Id
+	Secret   string // CF-Access-Client-Secret
+	AgentTok string // X-Agent-Token（可选，纵深防御）
+
+	HTTP *http.Client
+}
+
+// New 构造客户端。
+func New(base, clientID, secret, agentToken string) *Client {
+	return &Client{
+		Base:     base,
+		ClientID: clientID,
+		Secret:   secret,
+		AgentTok: agentToken,
+		HTTP:     &http.Client{Timeout: 40 * time.Second},
+	}
+}
+
+// Site 是门户下发的站点（agent 只关心这三个字段）。
+type Site struct {
+	Slug      string `json:"slug"`
+	LocalPort int    `json:"localPort"`
+	Target    string `json:"target"`
+}
+
+// Uplink 是门户下发的上行目标。
+type Uplink struct {
+	User string `json:"user"`
+	Host string `json:"host"`
+	Port int    `json:"port"`
+}
+
+// AgentUpdate 是自动更新指令。
+type AgentUpdate struct {
+	TargetVersion string `json:"targetVersion"` // latest / 具体版本 / hold
+	MinSupported  string `json:"minSupported"`
+	DownloadPath  string `json:"downloadPath"`
+	SHA256        string `json:"sha256"`
+}
+
+// Desired 是期望状态。
+type Desired struct {
+	Revision int64        `json:"revision"`
+	Uplink   Uplink       `json:"uplink"`
+	Sites    []Site       `json:"sites"`
+	Agent    *AgentUpdate `json:"agent,omitempty"`
+}
+
+// SiteStatus 是单站点运行状态。
+type SiteStatus struct {
+	Slug      string `json:"slug"`
+	State     string `json:"state"` // starting|running|degraded|failed|stopped
+	Since     string `json:"since,omitempty"`
+	LastError string `json:"lastError,omitempty"`
+}
+
+// StatusReport 是上报给门户的自身状态。
+type StatusReport struct {
+	AgentID      string       `json:"agentId"`
+	AgentVersion string       `json:"agentVersion"`
+	SSHOK        bool         `json:"sshOk"`
+	Sites        []SiteStatus `json:"sites"`
+}
+
+// Desired 拉取期望状态。longPoll=true 时服务端最多挂起 wait 秒，变更立刻返回，
+// 这样"网页上点保存 → 秒级生效"，而不必每 30 秒轮询。
+func (c *Client) Desired(ctx context.Context, revision int64, wait time.Duration) (*Desired, error) {
+	q := url.Values{}
+	q.Set("revision", strconv.FormatInt(revision, 10))
+	if wait > 0 {
+		q.Set("wait", wait.String())
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Base+"/api/agent/desired?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	c.auth(req)
+
+	var out Desired
+	if err := c.do(req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Status 上报自身与各站点状态。
+func (c *Client) Status(ctx context.Context, rep StatusReport) error {
+	body, err := json.Marshal(rep)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Base+"/api/agent/status", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.auth(req)
+
+	var ignored json.RawMessage
+	return c.do(req, &ignored)
+}
+
+// Download 下载自动更新包到 w。调用方负责校验 sha256。
+func (c *Client) Download(ctx context.Context, path string, w io.Writer) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Base+path, nil)
+	if err != nil {
+		return err
+	}
+	c.auth(req)
+
+	res, err := c.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("下载失败: HTTP %d", res.StatusCode)
+	}
+	_, err = io.Copy(w, res.Body)
+	return err
+}
+
+func (c *Client) auth(req *http.Request) {
+	if c.ClientID != "" {
+		req.Header.Set("CF-Access-Client-Id", c.ClientID)
+		req.Header.Set("CF-Access-Client-Secret", c.Secret)
+	}
+	if c.AgentTok != "" {
+		req.Header.Set("X-Agent-Token", c.AgentTok)
+	}
+	req.Header.Set("User-Agent", "intranet-agent")
+}
+
+func (c *Client) do(req *http.Request, out interface{}) error {
+	res, err := c.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+
+	if res.StatusCode == http.StatusNoContent {
+		return nil
+	}
+	if res.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(res.Body, 512))
+		return fmt.Errorf("%s %s: HTTP %d %s", req.Method, req.URL.Path, res.StatusCode, bytes.TrimSpace(body))
+	}
+	if out == nil {
+		return nil
+	}
+	return json.NewDecoder(res.Body).Decode(out)
+}

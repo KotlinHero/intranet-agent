@@ -1,0 +1,199 @@
+// agent 是内网站点机上的常驻程序。
+//
+// 它不做界面、不存站点清单，只做一件事：把门户下发的期望状态收敛成
+// 一组 ssh -N -R 子进程，并上报状态。子命令见 README。
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/pem"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/KotlinHero/intranet-agent/internal/config"
+	"github.com/KotlinHero/intranet-agent/internal/identity"
+	"github.com/KotlinHero/intranet-agent/internal/service"
+)
+
+// version 由 -ldflags "-X main.version=..." 注入。
+var version = "dev"
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+
+	var err error
+	switch os.Args[1] {
+	case "version", "-v", "--version":
+		fmt.Println(version)
+	case "keygen":
+		err = cmdKeygen(os.Args[2:])
+	case "init":
+		err = cmdInit(os.Args[2:])
+	case "run":
+		err = cmdRun(os.Args[2:])
+	case "check", "status", "install", "uninstall", "logs", "rollback":
+		err = fmt.Errorf("%q 尚未实现（M2）", os.Args[1])
+	case "help", "-h", "--help":
+		usage()
+	default:
+		err = fmt.Errorf("未知子命令: %q", os.Args[1])
+	}
+
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "错误:", err)
+		os.Exit(1)
+	}
+}
+
+func usage() {
+	fmt.Fprint(os.Stderr, `intranet-agent —— 内网站点隧道 agent
+
+用法:
+  intranet-agent version
+  intranet-agent keygen   [--out 路径]
+  intranet-agent init     --portal URL [--client-id ID --client-secret SECRET] [--ssh-path 路径] [--dir 目录]
+  intranet-agent run      （前台运行；服务模式下由 SCM 调用）
+  intranet-agent check | status | install | uninstall | logs | rollback   （M2）
+
+agent.json 默认路径: `+config.Path()+`
+`)
+}
+
+// cmdKeygen 生成 ed25519 密钥，私钥写文件（OpenSSH 格式），公钥打印到 stdout。
+// 公钥直接贴到 A 上 tunnel 账号的 authorized_keys —— M2 起改为 agent 自动上报给门户。
+func cmdKeygen(args []string) error {
+	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
+	out := fs.String("out", filepath.Join(config.DefaultDir(), "id_ed25519"), "私钥输出路径")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if _, err := os.Stat(*out); err == nil {
+		return fmt.Errorf("%s 已存在，先备份再删除", *out)
+	}
+	if err := os.MkdirAll(filepath.Dir(*out), 0o700); err != nil {
+		return err
+	}
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+
+	// OpenSSH 私钥格式：Win7 上 Git Bash 的 ssh.exe 能直接读。
+	block, err := ssh.MarshalPrivateKey(priv, "intranet-agent")
+	if err != nil {
+		return fmt.Errorf("序列化私钥失败: %w", err)
+	}
+	if err := os.WriteFile(*out, pem.EncodeToMemory(block), 0o600); err != nil {
+		return err
+	}
+
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		return err
+	}
+	authorized := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+
+	fmt.Printf("私钥: %s\n\n把下面这行加到 A 上 tunnel 账号的 authorized_keys：\n\n%s\n\n", *out, authorized)
+	return nil
+}
+
+// cmdInit 生成 agent.json。agentId 缺省由物理机派生（MachineGuid）。
+func cmdInit(args []string) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	portalURL := fs.String("portal", "", "门户地址，例如 https://intranet.example.com")
+	clientID := fs.String("client-id", "", "Cloudflare Access Service Token 的 Client ID")
+	clientSecret := fs.String("client-secret", "", "Cloudflare Access Service Token 的 Secret")
+	agentToken := fs.String("agent-token", "", "X-Agent-Token（可选，纵深防御）")
+	sshPath := fs.String("ssh-path", "", "ssh.exe 路径，例如 C:\\Program Files\\Git\\usr\\bin\\ssh.exe")
+	keyPath := fs.String("key-path", "", "私钥路径（默认 <dir>\\id_ed25519）")
+	dir := fs.String("dir", config.DefaultDir(), "数据目录")
+	force := fs.Bool("force", false, "覆盖已存在的配置")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *portalURL == "" {
+		return errors.New("必须提供 --portal")
+	}
+	if *agentToken != "" {
+		// 目前只用来占位，M2 由门户签发。
+		_ = agentToken
+	}
+
+	cfgPath := filepath.Join(*dir, config.FileName)
+	if _, err := os.Stat(cfgPath); err == nil && !*force {
+		return fmt.Errorf("%s 已存在（加 --force 覆盖）", cfgPath)
+	}
+	if *keyPath == "" {
+		*keyPath = filepath.Join(*dir, "id_ed25519")
+	}
+
+	id, err := identity.ID()
+	if err != nil {
+		return fmt.Errorf("无法派生 agentId: %w", err)
+	}
+
+	c := &config.Config{
+		Portal:             strings.TrimRight(*portalURL, "/"),
+		AccessClientID:     *clientID,
+		AccessClientSecret: *clientSecret,
+		AgentID:            id,
+		SSHPath:            *sshPath,
+		SSHKeyPath:         *keyPath,
+		LogLevel:           "info",
+	}
+	if c.SSHPath == "" {
+		c.SSHPath = `C:\Program Files\Git\usr\bin\ssh.exe`
+	}
+	if err := c.Save(cfgPath); err != nil {
+		return err
+	}
+
+	fmt.Printf("已写入 %s\n  agentId: %s（主机 %s）\n  portal : %s\n  ssh    : %s\n",
+		cfgPath, c.AgentID, identity.Label(), c.Portal, c.SSHPath)
+	fmt.Println("\n下一步: intranet-agent check（诊断连通性）")
+	return nil
+}
+
+// cmdRun 前台运行 / 服务模式运行。M2 在这里接上调和循环。
+func cmdRun(args []string) error {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	cfgPath := fs.String("config", config.Path(), "配置文件路径")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+
+	run := func(ctx context.Context) error {
+		fmt.Printf("agent 启动: id=%s version=%s portal=%s\n", cfg.AgentID, version, cfg.Portal)
+		<-ctx.Done()
+		fmt.Println("agent 退出")
+		return nil
+	}
+
+	if service.IsWindowsService() {
+		return service.Run(run)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return run(ctx)
+}

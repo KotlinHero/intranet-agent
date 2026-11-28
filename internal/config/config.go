@@ -1,0 +1,128 @@
+// Package config 读写 agent 的本地配置（agent.json）。
+//
+// 只有"机器特有"的东西留在这里；站点清单、上行目标（A 的地址）、端口分配
+// 都由门户下发 —— 这样新机器上线只需要 portal 地址 + token + 私钥。
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// FileName 是配置文件名。
+const FileName = "agent.json"
+
+// Config 对应 agent.json。
+type Config struct {
+	Portal             string `json:"portal"`                   // https://intranet.example.com
+	AccessClientID     string `json:"accessClientId"`           // Cloudflare Access Service Token
+	AccessClientSecret string `json:"accessClientSecret"`       // 与上者配对，等同口令，注意 ACL
+	AgentID            string `json:"agentId"`                  // 缺省由 MachineGuid 派生
+	SSHPath            string `json:"sshPath"`                  // Win7 上通常要显式给（Git Bash 的 ssh.exe）
+	SSHKeyPath         string `json:"sshKeyPath"`               // 私钥文件
+	KnownHostsPath     string `json:"knownHostsPath,omitempty"` // 由 portal 下发写入，避免 TOFU
+	LogLevel           string `json:"logLevel,omitempty"`       // debug|info|warn|error
+}
+
+// DefaultDir 返回默认数据目录：%ProgramData%\intranet-agent。
+// 用 ProgramData 而不是 exe 同级目录：服务以 LocalSystem 运行，exe 可能在只读位置。
+func DefaultDir() string {
+	if v := os.Getenv("INTRANET_AGENT_DIR"); v != "" {
+		return v
+	}
+	if pd := os.Getenv("ProgramData"); pd != "" {
+		return filepath.Join(pd, "intranet-agent")
+	}
+	return `C:\ProgramData\intranet-agent`
+}
+
+// Path 返回默认配置路径。
+func Path() string { return filepath.Join(DefaultDir(), FileName) }
+
+// Load 从 path 读取配置；path 为空时用默认路径。
+func Load(path string) (*Config, error) {
+	if path == "" {
+		path = Path()
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var c Config
+	if err := json.Unmarshal(b, &c); err != nil {
+		return nil, fmt.Errorf("解析 %s 失败: %w", path, err)
+	}
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+// Save 原子写入。先写同目录临时文件再 rename，避免服务重启时读到半个文件。
+func (c *Config) Save(path string) error {
+	if path == "" {
+		path = Path()
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".agent-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	// 配置里有 Access Client Secret，只给当前用户/系统读。
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+// Validate 做最基本的完整性检查（不校验远端可达性，那是 check 的事）。
+func (c *Config) Validate() error {
+	var missing []string
+	if strings.TrimSpace(c.Portal) == "" {
+		missing = append(missing, "portal")
+	}
+	if strings.TrimSpace(c.AgentID) == "" {
+		missing = append(missing, "agentId")
+	}
+	if strings.TrimSpace(c.SSHPath) == "" {
+		missing = append(missing, "sshPath")
+	}
+	if strings.TrimSpace(c.SSHKeyPath) == "" {
+		missing = append(missing, "sshKeyPath")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("agent.json 缺少字段: %s", strings.Join(missing, ", "))
+	}
+	if !strings.HasPrefix(c.Portal, "https://") {
+		return errors.New("portal 必须是 https:// 开头（Access Service Token 不能走明文）")
+	}
+	if c.LogLevel == "" {
+		c.LogLevel = "info"
+	}
+	return nil
+}
