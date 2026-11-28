@@ -22,6 +22,8 @@ import (
 
 	"github.com/KotlinHero/intranet-agent/internal/config"
 	"github.com/KotlinHero/intranet-agent/internal/identity"
+	"github.com/KotlinHero/intranet-agent/internal/logging"
+	"github.com/KotlinHero/intranet-agent/internal/runner"
 	"github.com/KotlinHero/intranet-agent/internal/service"
 )
 
@@ -44,8 +46,16 @@ func main() {
 		err = cmdInit(os.Args[2:])
 	case "run":
 		err = cmdRun(os.Args[2:])
-	case "check", "status", "install", "uninstall", "logs", "rollback":
-		err = fmt.Errorf("%q 尚未实现（M2）", os.Args[1])
+	case "check":
+		err = cmdCheck(os.Args[2:])
+	case "status":
+		err = cmdStatus(os.Args[2:])
+	case "install":
+		err = cmdInstall(os.Args[2:])
+	case "uninstall":
+		err = cmdUninstall(os.Args[2:])
+	case "logs", "rollback":
+		err = fmt.Errorf("%q 尚未实现（M3）", os.Args[1])
 	case "help", "-h", "--help":
 		usage()
 	default:
@@ -129,10 +139,6 @@ func cmdInit(args []string) error {
 	if *portalURL == "" {
 		return errors.New("必须提供 --portal")
 	}
-	if *agentToken != "" {
-		// 目前只用来占位，M2 由门户签发。
-		_ = agentToken
-	}
 
 	cfgPath := filepath.Join(*dir, config.FileName)
 	if _, err := os.Stat(cfgPath); err == nil && !*force {
@@ -151,6 +157,7 @@ func cmdInit(args []string) error {
 		Portal:             strings.TrimRight(*portalURL, "/"),
 		AccessClientID:     *clientID,
 		AccessClientSecret: *clientSecret,
+		AgentToken:         *agentToken,
 		AgentID:            id,
 		SSHPath:            *sshPath,
 		SSHKeyPath:         *keyPath,
@@ -183,10 +190,11 @@ func cmdRun(args []string) error {
 	}
 
 	run := func(ctx context.Context) error {
-		fmt.Printf("agent 启动: id=%s version=%s portal=%s\n", cfg.AgentID, version, cfg.Portal)
-		<-ctx.Done()
-		fmt.Println("agent 退出")
-		return nil
+		return runner.Run(ctx, runner.Options{
+			Config:  cfg,
+			Version: version,
+			Log:     logging.New(logging.Parse(cfg.LogLevel), os.Stderr),
+		})
 	}
 
 	if service.IsWindowsService() {

@@ -30,11 +30,22 @@ portal ──GET /api/agent/desired（长轮询）──▶ agent ──diff─�
 | 身份（`MachineGuid` → 8 位 agentId） | ✅ |
 | `keygen`（生成 ed25519 密钥并打印 OpenSSH 公钥） | ✅ |
 | `ssh` 子进程封装（隐藏窗口、可停） | ✅ |
-| 门户客户端（`desired`/`status` 类型与长轮询） | ✅ 骨架 |
-| 调和服务循环（期望状态 → 进程集合，指数退避） | ⬜ M2 |
-| Windows 服务注册/运行（`svc.Run`） | ⬜ M2 |
-| `check`/`install`/`uninstall`/`logs`/`rollback` | ⬜ M2 |
-| 自动更新（下载 → sha256 → 重命名替换 → 失败回滚） | ⬜ M2 |
+| 门户客户端（`desired` 长轮询 / `status` / `register`） | ✅ |
+| 调和循环（期望状态 → 进程集合，指数退避，状态上报） | ✅ |
+| Windows 服务（`svc.Run` + `install`/`uninstall` + 崩溃自动重启） | ✅ |
+| `check` / `status` 诊断 | ✅ |
+| 孤儿进程治理（Job Object：agent 死掉时 ssh 一起死） | ✅ |
+| 子进程 stderr 回传（认证失败 / 端口被占能看出来） | ✅ |
+| `logs` / `rollback` / 自动更新 | ⬜ M3 |
+
+### 已验证（本机 + 真机 A）
+
+- `keygen` → `init` → `check` → `run` 全流程；公钥经 portal 写进 A 的 authorized_keys
+- A 上出现 `127.0.0.1:20000` 监听，`curl` 打通到本机假上游
+- **门户 → 隧道 → 内网 全链路**：`Host: demo.example.com` 经 portal 反代到
+  A 的 `127.0.0.1:20000`，再由 ssh 隧道回到测试机，页面 Host 透传正确
+- 网页新增站点 → **150ms 内** agent 收到期望状态、起隧道（长轮询）
+- 杀掉 agent → Job Object 生效，ssh 子进程全部退出、A 上端口立即释放
 
 ## CLI（目标形态）
 

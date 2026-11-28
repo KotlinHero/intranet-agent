@@ -22,6 +22,7 @@ type Config struct {
 	AccessClientID     string `json:"accessClientId"`           // Cloudflare Access Service Token
 	AccessClientSecret string `json:"accessClientSecret"`       // 与上者配对，等同口令，注意 ACL
 	AgentID            string `json:"agentId"`                  // 缺省由 MachineGuid 派生
+	AgentToken         string `json:"agentToken,omitempty"`     // X-Agent-Token（agent 接口共享令牌）
 	SSHPath            string `json:"sshPath"`                  // Win7 上通常要显式给（Git Bash 的 ssh.exe）
 	SSHKeyPath         string `json:"sshKeyPath"`               // 私钥文件
 	KnownHostsPath     string `json:"knownHostsPath,omitempty"` // 由 portal 下发写入，避免 TOFU
@@ -119,7 +120,11 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("agent.json 缺少字段: %s", strings.Join(missing, ", "))
 	}
 	if !strings.HasPrefix(c.Portal, "https://") {
-		return errors.New("portal 必须是 https:// 开头（Access Service Token 不能走明文）")
+		// 本地联调例外：127.0.0.1 / localhost 允许 http（线上必须 https）
+		local := strings.HasPrefix(c.Portal, "http://127.0.0.1") || strings.HasPrefix(c.Portal, "http://localhost")
+		if !local {
+			return errors.New("portal 必须是 https:// 开头（Access Service Token 不能走明文）")
+		}
 	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"

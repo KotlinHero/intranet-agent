@@ -124,6 +124,32 @@ func (c *Client) Status(ctx context.Context, rep StatusReport) error {
 	return c.do(req, &ignored)
 }
 
+// RegisterRequest 是安装/首次启动时的登记请求。
+type RegisterRequest struct {
+	AgentID     string `json:"agentId"`
+	Label       string `json:"label"`
+	Fingerprint string `json:"fingerprint"`
+	PublicKey   string `json:"publicKey"`
+	Version     string `json:"version"`
+}
+
+// Register 把本机身份与公钥登记到门户（portal 会把它写进 A 的 authorized_keys）。
+func (c *Client) Register(ctx context.Context, req RegisterRequest) error {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Base+"/api/agent/register", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	c.auth(httpReq)
+
+	var ignored json.RawMessage
+	return c.do(httpReq, &ignored)
+}
+
 // Download 下载自动更新包到 w。调用方负责校验 sha256。
 func (c *Client) Download(ctx context.Context, path string, w io.Writer) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Base+path, nil)
