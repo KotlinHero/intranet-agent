@@ -143,7 +143,7 @@ func TestUnhealthyExitsAreReportedAndRetried(t *testing.T) {
 	r := New(baseSpec(), rec.starter, 200*time.Millisecond)
 	defer r.StopAll()
 
-	r.Apply([]Spec{{Slug: "demo", LocalPort: 20000, Target: "192.168.2.1:80"}})
+	r.Apply([]Spec{{Slug: "demo", LocalPort: 20000, Target: "192.168.1.10:80"}})
 	waitState(t, r, "demo", "starting")
 
 	// 还没到 healthyAfter 就退出 → degraded + 退避重试

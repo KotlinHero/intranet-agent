@@ -1,0 +1,12 @@
+{
+  "portal": "https://intranet.example.com",
+  "accessClientId": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.access",
+  "accessClientSecret": "change-me",
+  "agentToken": "change-me-agent-token",
+  "agentId": "3f9c21ab",
+  "sshPath": "C:\Program Files\Git\usr\bin\ssh.exe",
+  "sshKeyPath": "C:\ProgramData\intranet-agent\id_ed25519",
+  "knownHostsPath": "",
+  "logLevel": "info",
+  "updateWindow": "02:00-05:00"
+}

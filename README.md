@@ -101,6 +101,11 @@ make vet fmt
 
 交叉编译同样可行：`GOOS=windows GOARCH=amd64 go build ./cmd/agent`，不需要 CGO。
 
+## 配置
+
+本地配置是 `C:\ProgramData\intranet-agentgent.json`，结构见 `agent.example.json`
+（复制后填真实值；该文件本身不进仓库）。
+
 ## 部署（M2 完成后的目标形态）
 
 ```
