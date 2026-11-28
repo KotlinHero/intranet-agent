@@ -113,3 +113,7 @@ scp dist\intranet-agent.exe   B:C:\ProgramData\intranet-agent\
 intranet-agent init --portal https://intranet.example.com --token <Access Service Token>
 intranet-agent install
 ```
+
+## License
+
+MIT —— 见 [LICENSE](LICENSE)。
