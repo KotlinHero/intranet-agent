@@ -25,6 +25,7 @@ import (
 	"github.com/KotlinHero/intranet-agent/internal/logging"
 	"github.com/KotlinHero/intranet-agent/internal/runner"
 	"github.com/KotlinHero/intranet-agent/internal/service"
+	"github.com/KotlinHero/intranet-agent/internal/update"
 )
 
 // version 由 -ldflags "-X main.version=..." 注入。
@@ -54,8 +55,10 @@ func main() {
 		err = cmdInstall(os.Args[2:])
 	case "uninstall":
 		err = cmdUninstall(os.Args[2:])
-	case "logs", "rollback":
-		err = fmt.Errorf("%q 尚未实现（M3）", os.Args[1])
+	case "rollback":
+		err = cmdRollback(os.Args[2:])
+	case "logs":
+		err = cmdLogs(os.Args[2:])
 	case "help", "-h", "--help":
 		usage()
 	default:
@@ -63,6 +66,10 @@ func main() {
 	}
 
 	if err != nil {
+		if errors.Is(err, update.ErrNeedRestart) {
+			// 更新/回滚已完成：退出码 2，由 SCM 恢复策略用新 exe 拉起
+			os.Exit(2)
+		}
 		fmt.Fprintln(os.Stderr, "错误:", err)
 		os.Exit(1)
 	}
@@ -184,16 +191,43 @@ func cmdRun(args []string) error {
 		return err
 	}
 
+	// 先处理"上次更新留下的现场"，再加载配置。
+	// 顺序很重要：新版本如果连配置都解析不了，也要能被计一次失败并最终回滚。
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	reconcileErr := update.ReconcileOnStart(update.Options{
+		DataDir: filepath.Dir(exe), CurrentExe: exe, Version: version,
+	})
+
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		return err
 	}
 
+	dataDir := filepath.Dir(*cfgPath)
+	logger, closer, err := logging.NewFile(logging.Parse(cfg.LogLevel),
+		filepath.Join(dataDir, "logs", "agent.log"), 5<<20)
+	if err != nil {
+		return fmt.Errorf("打开日志文件失败: %w", err)
+	}
+	defer closer.Close()
+
+	switch {
+	case errors.Is(reconcileErr, update.ErrNeedRestart):
+		logger.Warn("更新未生效，已回滚，等待重启")
+		return reconcileErr
+	case reconcileErr != nil:
+		logger.Warn("处理上次更新状态失败", "err", reconcileErr)
+	}
+
 	run := func(ctx context.Context) error {
 		return runner.Run(ctx, runner.Options{
-			Config:  cfg,
-			Version: version,
-			Log:     logging.New(logging.Parse(cfg.LogLevel), os.Stderr),
+			Config:     cfg,
+			Version:    version,
+			Log:        logger,
+			CurrentExe: exe,
 		})
 	}
 

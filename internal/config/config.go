@@ -27,6 +27,7 @@ type Config struct {
 	SSHKeyPath         string `json:"sshKeyPath"`               // 私钥文件
 	KnownHostsPath     string `json:"knownHostsPath,omitempty"` // 由 portal 下发写入，避免 TOFU
 	LogLevel           string `json:"logLevel,omitempty"`       // debug|info|warn|error
+	UpdateWindow       string `json:"updateWindow,omitempty"`   // "02:00-05:00" 或 "always"
 }
 
 // DefaultDir 返回默认数据目录：%ProgramData%\intranet-agent。
@@ -128,6 +129,9 @@ func (c *Config) Validate() error {
 	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
+	}
+	if c.UpdateWindow == "" {
+		c.UpdateWindow = "02:00-05:00"
 	}
 	return nil
 }

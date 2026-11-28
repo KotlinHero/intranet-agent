@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -55,6 +56,23 @@ type Logger struct {
 	mu    sync.Mutex
 	w     io.Writer
 	level Level
+}
+
+// NewFile 构造写文件的 Logger；文件超过 maxBytes 时轮转为 .1（只保留一份历史）。
+// 服务模式下 stderr 没人看，必须落文件。
+func NewFile(level Level, path string, maxBytes int64) (*Logger, io.Closer, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, nil, err
+	}
+	if fi, err := os.Stat(path); err == nil && maxBytes > 0 && fi.Size() > maxBytes {
+		_ = os.Remove(path + ".1")
+		_ = os.Rename(path, path+".1")
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, nil, err
+	}
+	return New(level, f), f, nil
 }
 
 // New 构造 Logger。

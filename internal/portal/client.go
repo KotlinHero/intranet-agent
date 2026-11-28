@@ -55,10 +55,11 @@ type Uplink struct {
 
 // AgentUpdate 是自动更新指令。
 type AgentUpdate struct {
-	TargetVersion string `json:"targetVersion"` // latest / 具体版本 / hold
+	TargetVersion string `json:"targetVersion"` // 具体版本 / hold
 	MinSupported  string `json:"minSupported"`
 	DownloadPath  string `json:"downloadPath"`
 	SHA256        string `json:"sha256"`
+	Size          int64  `json:"size"`
 }
 
 // Desired 是期望状态。

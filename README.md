@@ -36,7 +36,21 @@ portal ──GET /api/agent/desired（长轮询）──▶ agent ──diff─�
 | `check` / `status` 诊断 | ✅ |
 | 孤儿进程治理（Job Object：agent 死掉时 ssh 一起死） | ✅ |
 | 子进程 stderr 回传（认证失败 / 端口被占能看出来） | ✅ |
-| `logs` / `rollback` / 自动更新 | ⬜ M3 |
+| 自动更新（下载→sha256→改名替换→退出2→SCM 拉起，失败两次回滚） | ✅ |
+| `logs`（含 -f 跟踪）/ `rollback` | ✅ |
+
+### 自动更新的行为
+
+1. 门户 `desired.agent` 里给出 `targetVersion` / `sha256` / `downloadPath`；
+2. 只在 `updateWindow`（默认 `02:00-05:00`）内执行，`"always"` 可关掉限制；
+3. 下载走已认证的门户客户端，流式算 sha256，校验不过直接丢弃；
+4. 当前 exe 改名为 `agent.prev.exe` → 新文件写回原路径 → 写 `update.state` → **退出码 2**；
+5. `install` 时配好的 SCM 恢复策略用新 exe 拉起；新版本启动时清理 `agent.prev.exe`；
+6. 连续两次没能换成新版本 → 自动回滚并再次退出 2。
+
+**注意**：exe 必须放在可写目录（`C:\ProgramData\intranet-agent\`），
+放 `Program Files` 下会因为无写权限而更新失败。新版本连 main 都跑不起来时，
+需人工把 `agent.prev.exe` 改名回 `intranet-agent.exe`（服务停止后操作）。
 
 ### 已验证（本机 + 真机 A）
 
@@ -46,6 +60,10 @@ portal ──GET /api/agent/desired（长轮询）──▶ agent ──diff─�
   A 的 `127.0.0.1:20000`，再由 ssh 隧道回到测试机，页面 Host 透传正确
 - 网页新增站点 → **150ms 内** agent 收到期望状态、起隧道（长轮询）
 - 杀掉 agent → Job Object 生效，ssh 子进程全部退出、A 上端口立即释放
+- **自动更新**：0.2.0 起在 175ms 内完成"登记 → 拉取 → 下载 6.6MB → 校验 → 替换 → 退出 2"；
+  `agent.prev.exe` / `update.state` 正确留下；新版启动后现场自动清理
+- **回滚**：构造 `pendingVersion` 不匹配的 state，第二次启动自动回滚（exe 与 prev 校验一致），
+  日志输出"更新未生效，已回滚，等待重启"
 
 ## CLI（目标形态）
 
