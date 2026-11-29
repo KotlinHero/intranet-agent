@@ -112,6 +112,9 @@ internal/console/    控制台：UTF-8 代码页、自提权、问答、等回�
 - **控制台不要用 `SetConsoleOutputCP(65001)`**：Win7 中文版默认光栅字体下切 65001 会
   **整屏不渲染**（窗口空白、程序其实在等输入，实测踩过）。现在 `console.Stdout()` 用
   `WriteConsoleW`（UTF-8 → UTF-16）直接写 Unicode，既不改用户控制台设置，也不依赖字体。
+- **安装诊断必须先 register 再 probe SSH**：首次安装时 A 的 authorized_keys 里还没有这把
+  密钥，直接探测必然报 `unable to authenticate ... [none publickey]`（看起来像配置错了，
+  其实只是顺序问题）。服务启动时 runner 会自己登记，所以这个失败不影响安装。
 - **`setup` 一开始就写 `install.log`**（数据目录，不可写时退 `%TEMP%`）：双击后窗口空白、
   UAC 交接失败这类问题，只能靠这份日志留证据（记录 admin/交互/argv/每一步）。
 - **克隆镜像**会让多台机器共享同一 `MachineGuid` → agentId 撞车；门户返回 409 时提示用
