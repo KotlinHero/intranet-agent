@@ -105,7 +105,7 @@ jobs:
         run: |
           # 注意：通配符由本地 shell 展开（相对 cwd），必须先把文件名取出来再交给 tar -C
           files=$(cd out && ls -- *.exe)
-          tar -C out -cf - $files | ssh -o BatchMode=yes -o StrictHostKeyChecking=yes \
+          tar -C out -cf - $files | ssh -C -o BatchMode=yes -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=15 -o ServerAliveInterval=15 \
             "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}"
 
