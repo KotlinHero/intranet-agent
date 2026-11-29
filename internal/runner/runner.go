@@ -259,6 +259,12 @@ func registerWithRetry(ctx context.Context, client *portal.Client, cfg *config.C
 	}
 }
 
+// BuildRegister 供安装时的诊断使用：SSH 探测前必须先把公钥登记到门户，
+// 否则 A 的 authorized_keys 里还没有这把密钥（首次安装必然认证失败）。
+func BuildRegister(cfg *config.Config, version string) (portal.RegisterRequest, error) {
+	return buildRegister(cfg, version)
+}
+
 // buildRegister 组装登记请求。公钥从私钥文件推导（只读私钥，不出网）。
 func buildRegister(cfg *config.Config, version string) (portal.RegisterRequest, error) {
 	pub, err := publicKeyFromPrivate(cfg.SSHKeyPath)

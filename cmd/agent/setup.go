@@ -18,6 +18,7 @@ import (
 	"github.com/KotlinHero/intranet-agent/internal/console"
 	"github.com/KotlinHero/intranet-agent/internal/installer"
 	"github.com/KotlinHero/intranet-agent/internal/portal"
+	"github.com/KotlinHero/intranet-agent/internal/runner"
 	"github.com/KotlinHero/intranet-agent/internal/sshtunnel"
 )
 
@@ -189,6 +190,19 @@ func openInstallLog(dir string) (*os.File, string, func()) {
 func probePortal(ctx context.Context, cfg *config.Config) (string, error) {
 	client := portal.New(cfg.Portal, cfg.AccessClientID, cfg.AccessClientSecret, cfg.AgentToken)
 
+	// 先把公钥登记到门户：门户会把它写进 A 的 authorized_keys（tunnel 账号）。
+	// 这一步必须在 SSH 探测之前 —— 首次安装时 A 还不认识这把密钥，
+	// 直接探测只会得到 "unable to authenticate ... [none publickey]"。
+	reg, err := runner.BuildRegister(cfg, version)
+	if err != nil {
+		return "", fmt.Errorf("读取公钥失败: %w", err)
+	}
+	rctx, cancelReg := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelReg()
+	if err := client.Register(rctx, reg); err != nil {
+		return "", fmt.Errorf("向门户登记公钥失败（检查 AGENT_TOKEN）: %w", err)
+	}
+
 	dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	desired, err := client.Desired(dctx, 0, 0)
@@ -210,7 +224,7 @@ func probePortal(ctx context.Context, cfg *config.Config) (string, error) {
 		return "", fmt.Errorf("SSH 探测失败: %w", err)
 	}
 
-	return fmt.Sprintf("revision=%d，%d 个站点，上行 %s@%s:%d",
+	return fmt.Sprintf("已登记，revision=%d，%d 个站点，上行 %s@%s:%d",
 		desired.Revision, len(desired.Sites), desired.Uplink.User, desired.Uplink.Host, desired.Uplink.Port), nil
 }
 
