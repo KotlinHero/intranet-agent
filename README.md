@@ -153,7 +153,7 @@ tag 值，并额外附一份 GitHub Release。不要用 `0.4.0-dev.9` 这类后�
 
 | 名称 | 类型 | 说明 |
 |---|---|---|
-| `DEPLOY_HOST` / `DEPLOY_USER` / `DEPLOY_SSH_KEY` / `DEPLOY_KNOWN_HOSTS` | Secret | A 的地址与部署密钥（`deploy` 用户，强制命令，无 shell） |
+| `DEPLOY_HOST` / `DEPLOY_USER` / `DEPLOY_SSH_KEY` / `DEPLOY_KNOWN_HOSTS` | Secret | A 的地址与部署密钥（默认 root 的强制命令密钥，无 shell） |
 | `PORTAL_URL` | Variable | `https://<门户域名>`，编译进 exe 当安装时的默认值 |
 | `DEPLOY_ENABLED` | Variable | 设为 `false` 可一键停止上传 |
 
