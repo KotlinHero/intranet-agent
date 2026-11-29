@@ -1,20 +1,25 @@
-// Package sshtunnel 管一条 `ssh -N -R` 子进程：拼参数、启动、停止。
+// Package sshtunnel 管理一条从站点机到 A 的远程端口转发（ssh -R）。
 //
-// 一条隧道一个进程（不是一个进程挂多个 -R）：
-//   - 增删站点只影响自己那条，其他站点零中断；
-//   - 某条隧道绑定失败不会拖垮全部。
+// 有两种实现：
+//   - native（默认）：进程内 golang.org/x/crypto/ssh 的 tcpip-forward，单 exe 零外部依赖；
+//   - external：起 Git Bash 的 ssh.exe（旧实现，保留一版回退）。
 //
-// Windows 特有的一点：从服务里起子进程必须隐藏控制台窗口，见 sysproc_windows.go。
+// 一条隧道一个独立连接/进程：增删站点只影响自己，某条绑定失败不会拖垮全部。
 package sshtunnel
 
 import (
 	"context"
 	"fmt"
-	"os/exec"
+	"net"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 // Uplink 是上行目标（公网服务器 A）。由门户下发，不写在本地配置里。
@@ -31,152 +36,126 @@ type Spec struct {
 	Target    string // 内网目标 host:port，从本机解析并连接
 
 	Uplink         Uplink
-	SSHPath        string // C:\Program Files\Git\usr\bin\ssh.exe
+	Mode           string // ""/"native" | "external"
+	SSHPath        string // external：C:/Program Files/Git/usr/bin/ssh.exe
 	KeyPath        string
-	KnownHostsPath string // 由 portal 下发，避免首次连接 TOFU
+	KnownHostsPath string // native/external 共用；由 portal 下发后写入，避免 TOFU
 }
 
-// strictHostKeySetting 决定主机密钥校验策略。
-func strictHostKeySetting(knownHostsPath string) string {
-	if knownHostsPath != "" {
-		return "StrictHostKeyChecking=yes"
-	}
-	return "StrictHostKeyChecking=accept-new"
+// Proc 是一条已启动的隧道。reconcile 只依赖这两个方法。
+type Proc interface {
+	Wait() error
+	Stop(timeout time.Duration) error
 }
 
-// Args 拼出 ssh 参数。
-//
-// 几个不能省的：
-//   - ExplicitHostKeyChecking: 首次连接就验证主机密钥（配合 portal 下发的 known_hosts）
-//   - ExitOnForwardFailure:   绑定失败立刻退出，而不是假装建好了
-//   - ServerAliveInterval:    心跳，断线能被 agent 感知
-//   - 显式 127.0.0.1 绑定:    A 上只监听回环，由 cloudflared/portal 访问
-func (s Spec) Args() []string {
-	args := []string{
-		"-N",
-		"-T",
-		"-o", "BatchMode=yes",
-		"-o", "ExitOnForwardFailure=yes",
-		"-o", "ServerAliveInterval=15",
-		"-o", "ServerAliveCountMax=3",
-		// 有 known_hosts（由 portal 下发）就严格校验；没有则首次接受并记录（TOFU）。
-		// 后者是 M2 的权宜：M3 由 portal 下发 A 的主机密钥后改成严格模式。
-		"-o", strictHostKeySetting(s.KnownHostsPath),
-		"-o", "ConnectTimeout=15",
-		"-o", "LogLevel=ERROR",
+// Start 按 Mode 选择实现。
+func Start(ctx context.Context, s Spec) (Proc, error) {
+	switch normalizeMode(s.Mode) {
+	case "external":
+		return startExternal(ctx, s)
+	case "native":
+		return startNative(ctx, s)
+	default:
+		return nil, fmt.Errorf("未知 sshMode: %q（只能是 native 或 external）", s.Mode)
 	}
-	if s.KnownHostsPath != "" {
-		args = append(args, "-o", "UserKnownHostsFile="+s.KnownHostsPath)
-	}
-	if s.KeyPath != "" {
-		args = append(args, "-i", s.KeyPath, "-o", "IdentitiesOnly=yes")
-	}
-	args = append(args,
-		"-R", fmt.Sprintf("127.0.0.1:%d:%s", s.LocalPort, s.Target),
-		"-p", strconv.Itoa(s.Uplink.Port),
-		s.Uplink.User+"@"+s.Uplink.Host,
-	)
-	return args
 }
 
-// Running 是一条已启动的隧道。
-//
-// 进程的 Wait 只允许调一次，所以这里在 Start 时就启动一个 goroutine 等待，
-// 其他调用方一律等 done 通道 —— 避免 reconcile 与 Stop 同时 Wait 报错。
-type Running struct {
-	Slug      string
-	LocalPort int
-	Cmd       *exec.Cmd
-	StartedAt time.Time
-
-	done    chan struct{}
-	waitErr error
-	stderr  *tailBuffer
+func normalizeMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "native":
+		return "native"
+	case "external":
+		return "external"
+	default:
+		return strings.ToLower(strings.TrimSpace(mode))
+	}
 }
 
-// tailBuffer 只保留最近 2KB 输出，用来把 ssh 的错误原因带回给上层。
-type tailBuffer struct {
-	mu   sync.Mutex
-	data []byte
-}
-
-const tailLimit = 2048
-
-func (t *tailBuffer) Write(p []byte) (int, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.data = append(t.data, p...)
-	if len(t.data) > tailLimit {
-		t.data = t.data[len(t.data)-tailLimit:]
-	}
-	return len(p), nil
-}
-
-func (t *tailBuffer) String() string {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return strings.TrimSpace(string(t.data))
-}
-
-// Start 启动隧道进程（不等待认证完成 —— 用 IsUp 判断）。
-func Start(ctx context.Context, s Spec) (*Running, error) {
-	cmd := exec.CommandContext(ctx, s.SSHPath, s.Args()...)
-	cmd.SysProcAttr = sysProcAttr()
-
-	buf := &tailBuffer{}
-	cmd.Stdout = nil
-	cmd.Stderr = buf // 保留末尾输出，退出时用于定位（认证失败 / 端口被占 / 网络不可达）
-
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("启动 ssh 失败: %w", err)
-	}
-	assignToJob(cmd.Process.Pid)
-
-	r := &Running{
-		Slug: s.Slug, LocalPort: s.LocalPort, Cmd: cmd, StartedAt: time.Now(),
-		done: make(chan struct{}), stderr: buf,
-	}
-	go func() {
-		r.waitErr = cmd.Wait()
-		close(r.done)
-	}()
-	return r, nil
-}
-
-// Wait 阻塞到进程退出，错误里带上 ssh 的最后几行输出。
-func (r *Running) Wait() error {
-	if r == nil || r.done == nil {
-		return nil
-	}
-	<-r.done
-
-	tail := ""
-	if r.stderr != nil {
-		tail = r.stderr.String()
-	}
-	if r.waitErr == nil {
-		if tail != "" {
-			return fmt.Errorf("ssh 已退出: %s", tail)
+// Probe 做一次真正的 SSH 探测：连接、认证，并在 A 上申请一个随机端口再释放。
+// 用来验证“密钥/主机密钥/sshd 转发权限”都通，而不是只看 ssh.exe 是否存在。
+func Probe(ctx context.Context, s Spec) error {
+	if normalizeMode(s.Mode) == "external" {
+		if strings.TrimSpace(s.SSHPath) == "" {
+			return fmt.Errorf("sshPath 为空")
 		}
-		return fmt.Errorf("ssh 已退出")
+		if _, err := os.Stat(s.SSHPath); err != nil {
+			return fmt.Errorf("ssh.exe 不存在: %s", s.SSHPath)
+		}
+		return nil
 	}
-	if tail != "" {
-		return fmt.Errorf("%v: %s", r.waitErr, tail)
+
+	client, err := dialNative(ctx, s)
+	if err != nil {
+		return err
 	}
-	return r.waitErr
+	defer client.Close()
+
+	ln, err := client.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("SSH 认证通过，但 A 拒绝端口转发: %w", err)
+	}
+	return ln.Close()
 }
 
-// Stop 结束进程并等它真的退出。
-func (r *Running) Stop(timeout time.Duration) error {
-	if r == nil || r.Cmd == nil || r.Cmd.Process == nil {
-		return nil
-	}
-	_ = r.Cmd.Process.Kill()
+// knownHostsMu 串行化 known_hosts 的读/写，避免多条隧道同时 TOFU 时写坏文件。
+var knownHostsMu sync.Mutex
 
-	select {
-	case <-r.done:
-		return nil
-	case <-time.After(timeout):
-		return fmt.Errorf("停止 ssh 超时（slug=%s）", r.Slug)
+// WriteKnownHosts 用门户下发的 A 主机公钥重写 known_hosts。
+// 空 keys 表示门户没配置，保持现状（native 会走 TOFU）。
+func WriteKnownHosts(path, host string, port int, keys []string) error {
+	clean := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if strings.TrimSpace(k) != "" {
+			clean = append(clean, strings.TrimSpace(k))
+		}
 	}
+	if len(clean) == 0 {
+		return nil
+	}
+	if strings.TrimSpace(path) == "" {
+		return fmt.Errorf("knownHostsPath 为空")
+	}
+	if strings.TrimSpace(host) == "" {
+		return fmt.Errorf("uplink.host 为空")
+	}
+
+	addr := knownhosts.Normalize(net.JoinHostPort(host, strconv.Itoa(port)))
+	lines := make([]string, 0, len(clean))
+	for _, raw := range clean {
+		pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(raw))
+		if err != nil {
+			return fmt.Errorf("hostKey 不是合法的 OpenSSH 公钥: %w", err)
+		}
+		lines = append(lines, knownhosts.Line([]string{addr}, pub))
+	}
+
+	knownHostsMu.Lock()
+	defer knownHostsMu.Unlock()
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".known_hosts-*.tmp")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+
+	if _, err := tmp.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(name, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
 }

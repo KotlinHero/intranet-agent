@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/KotlinHero/intranet-agent/internal/config"
+	"github.com/KotlinHero/intranet-agent/internal/keyfile"
 	"github.com/KotlinHero/intranet-agent/internal/portal"
 	"github.com/KotlinHero/intranet-agent/internal/sshtunnel"
 	"github.com/KotlinHero/intranet-agent/internal/update"
@@ -42,24 +43,36 @@ func cmdCheck(args []string) error {
 		mark(false, "读取 %s: %v", *cfgPath, err)
 		return fmt.Errorf("配置不可用")
 	}
-	mark(true, "%s（agentId=%s, portal=%s）", *cfgPath, cfg.AgentID, cfg.Portal)
+	mark(true, "%s（agentId=%s, portal=%s, sshMode=%s）", *cfgPath, cfg.AgentID, cfg.Portal, cfg.SSHMode)
 
 	fmt.Println("本机")
 	mark(true, "主机名 %s", hostname())
-	if fi, err := os.Stat(cfg.SSHPath); err != nil {
-		mark(false, "ssh 不存在: %s（在 agent.json 里改 sshPath）", cfg.SSHPath)
+	if cfg.Native() {
+		if _, err := os.Stat(cfg.SSHKeyPath); err != nil {
+			mark(false, "私钥不存在: %s（先跑 intranet-agent keygen）", cfg.SSHKeyPath)
+		} else if pub, err := keyfile.DerivePublic(cfg.SSHKeyPath); err != nil {
+			mark(false, "私钥不可用: %v", err)
+		} else {
+			mark(true, "私钥 %s（公钥 %s…）", cfg.SSHKeyPath, shortKey(pub))
+		}
 	} else {
-		mark(true, "ssh %s（%d 字节）", cfg.SSHPath, fi.Size())
-	}
-	if _, err := os.Stat(cfg.SSHKeyPath); err != nil {
-		mark(false, "私钥不存在: %s（先跑 intranet-agent keygen）", cfg.SSHKeyPath)
-	} else {
-		mark(true, "私钥 %s", cfg.SSHKeyPath)
+		if fi, err := os.Stat(cfg.SSHPath); err != nil {
+			mark(false, "ssh 不存在: %s（在 agent.json 里改 sshPath）", cfg.SSHPath)
+		} else {
+			mark(true, "ssh %s（%d 字节）", cfg.SSHPath, fi.Size())
+		}
+		if _, err := os.Stat(cfg.SSHKeyPath); err != nil {
+			mark(false, "私钥不存在: %s（先跑 intranet-agent keygen）", cfg.SSHKeyPath)
+		} else {
+			mark(true, "私钥 %s", cfg.SSHKeyPath)
+		}
 	}
 	if cfg.KnownHostsPath == "" {
 		fmt.Println("  ! known_hosts 未配置：首次连接会接受并记录 A 的主机密钥（TOFU）")
+	} else if fi, err := os.Stat(cfg.KnownHostsPath); err == nil {
+		mark(true, "known_hosts %s（%d 字节）", cfg.KnownHostsPath, fi.Size())
 	} else {
-		mark(true, "known_hosts %s", cfg.KnownHostsPath)
+		fmt.Printf("  ! known_hosts 尚不存在（%s）：首次连接按 TOFU 写入\n", cfg.KnownHostsPath)
 	}
 
 	fmt.Println("门户")
@@ -74,11 +87,32 @@ func cmdCheck(args []string) error {
 		return fmt.Errorf("诊断失败")
 	}
 	mark(true, "期望状态 revision=%d，下发 %d 个站点", desired.Revision, len(desired.Sites))
-	mark(desired.Uplink.Host != "", "上行目标 %s@%s:%d",
-		desired.Uplink.User, desired.Uplink.Host, desired.Uplink.Port)
+	mark(desired.Uplink.Host != "", "上行目标 %s@%s:%d（%d 个 host key）",
+		desired.Uplink.User, desired.Uplink.Host, desired.Uplink.Port, len(desired.Uplink.HostKeys))
 
 	for _, s := range desired.Sites {
 		fmt.Printf("    - %-10s 127.0.0.1:%d -> %s\n", s.Slug, s.LocalPort, s.Target)
+	}
+
+	if cfg.KnownHostsPath == "" {
+		if cfg.Native() {
+			mark(false, "native 模式未配置 known_hosts 路径")
+		}
+	} else if err := sshtunnel.WriteKnownHosts(cfg.KnownHostsPath, desired.Uplink.Host, desired.Uplink.Port, desired.Uplink.HostKeys); err != nil {
+		mark(false, "写入 known_hosts 失败: %v", err)
+	} else if len(desired.Uplink.HostKeys) > 0 {
+		mark(true, "已用门户下发的 host key 更新 known_hosts")
+	}
+
+	// 真连一次：认证 + 在 A 上申请随机端口（验证转发权限），而不是只看文件存在。
+	probeCtx, cancelProbe := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancelProbe()
+	if err := sshtunnel.Probe(probeCtx, specForCheck(cfg, desired.Uplink)); err != nil {
+		mark(false, "SSH 探测失败: %v", err)
+	} else if cfg.Native() {
+		mark(true, "SSH 认证与端口转发权限正常")
+	} else {
+		mark(true, "ssh.exe 存在（external 模式未做认证探测）")
 	}
 
 	fmt.Printf("\n结论：%s\n", failText(ok))
@@ -112,10 +146,19 @@ func hostname() string {
 func specForCheck(cfg *config.Config, u portal.Uplink) sshtunnel.Spec {
 	return sshtunnel.Spec{
 		Uplink:         sshtunnel.Uplink{User: u.User, Host: u.Host, Port: u.Port},
+		Mode:           cfg.SSHMode,
 		SSHPath:        cfg.SSHPath,
 		KeyPath:        cfg.SSHKeyPath,
 		KnownHostsPath: cfg.KnownHostsPath,
 	}
+}
+
+func shortKey(pub string) string {
+	pub = strings.TrimSpace(pub)
+	if len(pub) <= 24 {
+		return pub
+	}
+	return pub[:24]
 }
 
 // cmdRollback 把 agent.prev.exe 换回来。CLI 场景下需要手工重启服务。

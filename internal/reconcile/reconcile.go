@@ -1,4 +1,4 @@
-// Package reconcile 把"期望的站点集合"收敛成"一组 ssh 隧道进程"。
+// Package reconcile 把"期望的站点集合"收敛成"一组远程转发"。
 //
 // 每条隧道一个 supervisor goroutine：
 //   - 启动失败/中途退出 → 指数退避重启（1,2,4,…,60s）
@@ -15,7 +15,7 @@ import (
 	"github.com/KotlinHero/intranet-agent/internal/sshtunnel"
 )
 
-// Proc 是一条隧道进程（真实实现是 sshtunnel.Running；测试用假实现）。
+// Proc 是一条隧道（真实实现是 sshtunnel 的 native/external；测试用假实现）。
 type Proc interface {
 	Wait() error
 	Stop(timeout time.Duration) error

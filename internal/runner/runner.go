@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/KotlinHero/intranet-agent/internal/config"
 	"github.com/KotlinHero/intranet-agent/internal/identity"
+	"github.com/KotlinHero/intranet-agent/internal/keyfile"
 	"github.com/KotlinHero/intranet-agent/internal/logging"
 	"github.com/KotlinHero/intranet-agent/internal/portal"
 	"github.com/KotlinHero/intranet-agent/internal/reconcile"
@@ -85,12 +85,32 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 
+	// 先落 known_hosts 再建隧道：门户下发的 A 主机公钥优先于 TOFU。
+	// 用签名避免每 25s 长轮询都重写一次文件；host key 轮换（revision 不变）也能生效。
+	hostKeysSig := ""
+	applyHostKeys := func(u portal.Uplink) {
+		if cfg.KnownHostsPath == "" {
+			return
+		}
+		sig := fmt.Sprintf("%s:%d|%s", u.Host, u.Port, strings.Join(u.HostKeys, "\n"))
+		if sig == hostKeysSig {
+			return
+		}
+		if err := sshtunnel.WriteKnownHosts(cfg.KnownHostsPath, u.Host, u.Port, u.HostKeys); err != nil {
+			log.Warn("写入 known_hosts 失败，将沿用现有文件", "err", err)
+			return
+		}
+		hostKeysSig = sig
+	}
+	applyHostKeys(desired.Uplink)
+
 	base := sshtunnel.Spec{
 		Uplink: sshtunnel.Uplink{
 			User: desired.Uplink.User,
 			Host: desired.Uplink.Host,
 			Port: desired.Uplink.Port,
 		},
+		Mode:           cfg.SSHMode,
 		SSHPath:        cfg.SSHPath,
 		KeyPath:        cfg.SSHKeyPath,
 		KnownHostsPath: cfg.KnownHostsPath,
@@ -133,6 +153,8 @@ func Run(ctx context.Context, o Options) error {
 			}
 			continue
 		}
+
+		applyHostKeys(next.Uplink)
 
 		if next.Revision != revision {
 			if changed := rec.Apply(toSpecs(next.Sites)); changed {
@@ -252,10 +274,8 @@ func buildRegister(cfg *config.Config, version string) (portal.RegisterRequest, 
 	}, nil
 }
 
-// publicKeyFromPrivate 用 ssh-keygen 之外的办法拿公钥：读私钥文件里的公钥部分。
-//
-// 这里刻意不引 x/crypto 的私钥解析之外的东西：agent 只需要"把私钥旁边的公钥发上去"，
-// 如果同目录有 .pub 就直接用，否则退化为从私钥推导。
+// publicKeyFromPrivate 拿公钥：优先读 .pub；没有就在进程内从私钥推导。
+// 不再依赖 Git Bash 的 ssh-keygen —— 服务以 SYSTEM 运行，PATH 里不一定有它。
 func publicKeyFromPrivate(keyPath string) (string, error) {
 	if b, err := os.ReadFile(keyPath + ".pub"); err == nil {
 		v := strings.TrimSpace(string(b))
@@ -263,9 +283,11 @@ func publicKeyFromPrivate(keyPath string) (string, error) {
 			return v, nil
 		}
 	}
-	// 没有 .pub：让 ssh-keygen 生成（Windows 上 Git Bash 自带），
-	// 失败则返回错误，由上层提示"用 keygen 重新生成"。
-	return deriveWithKeygen(keyPath)
+	pub, err := keyfile.DerivePublic(keyPath)
+	if err != nil {
+		return "", fmt.Errorf("读取/解析私钥失败（%s）: %w", keyPath, err)
+	}
+	return pub, nil
 }
 
 func statusOf(cfg *config.Config, version string, rec *reconcile.Reconciler) portal.StatusReport {
@@ -336,14 +358,4 @@ func sleep(ctx context.Context, d time.Duration) bool {
 	case <-t.C:
 		return true
 	}
-}
-
-// deriveWithKeygen 用 ssh-keygen -y 从私钥推导公钥（Git Bash 自带）。
-func deriveWithKeygen(keyPath string) (string, error) {
-	cmd := exec.Command("ssh-keygen", "-y", "-f", keyPath)
-	out, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("没有找到 %s.pub，且 ssh-keygen -y 失败（请用 intranet-agent keygen 重新生成密钥）", keyPath)
-	}
-	return strings.TrimSpace(string(out)), nil
 }

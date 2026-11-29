@@ -9,10 +9,11 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Windows 上子进程默认不会随父进程退出 —— agent 被杀掉后 ssh 会变孤儿，
-// 下次启动就抢不到端口（"remote port forwarding failed"）。
+// 仅 external 模式使用：Windows 上子进程默认不会随父进程退出 —— agent 被杀掉后
+// ssh 会变孤儿，下次启动就抢不到端口（"remote port forwarding failed"）。
 // 用一个 KILL_ON_JOB_CLOSE 的 Job Object 把所有 ssh 关在里面，
 // 父进程句柄一关（进程死掉时由系统关闭），子进程随之被终止。
+// native 模式没有子进程，不需要这段。
 
 var (
 	jobOnce   sync.Once

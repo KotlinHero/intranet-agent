@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strconv"
 	"time"
 )
@@ -48,9 +49,10 @@ type Site struct {
 
 // Uplink 是门户下发的上行目标。
 type Uplink struct {
-	User string `json:"user"`
-	Host string `json:"host"`
-	Port int    `json:"port"`
+	User     string   `json:"user"`
+	Host     string   `json:"host"`
+	Port     int      `json:"port"`
+	HostKeys []string `json:"hostKeys,omitempty"` // A 的 host key，写 known_hosts 用
 }
 
 // AgentUpdate 是自动更新指令。
@@ -91,6 +93,8 @@ type StatusReport struct {
 func (c *Client) Desired(ctx context.Context, revision int64, wait time.Duration) (*Desired, error) {
 	q := url.Values{}
 	q.Set("revision", strconv.FormatInt(revision, 10))
+	// 必须带架构：门户默认 amd64，32 位机会下错更新包。
+	q.Set("arch", runtime.GOARCH)
 	if wait > 0 {
 		q.Set("wait", wait.String())
 	}

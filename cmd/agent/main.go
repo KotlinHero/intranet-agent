@@ -1,7 +1,7 @@
 // agent 是内网站点机上的常驻程序。
 //
 // 它不做界面、不存站点清单，只做一件事：把门户下发的期望状态收敛成
-// 一组 ssh -N -R 子进程，并上报状态。子命令见 README。
+// 一组 ssh -R 远程转发（默认进程内实现），并上报状态。子命令见 README。
 package main
 
 import (
@@ -22,6 +22,7 @@ import (
 
 	"github.com/KotlinHero/intranet-agent/internal/config"
 	"github.com/KotlinHero/intranet-agent/internal/identity"
+	"github.com/KotlinHero/intranet-agent/internal/keyfile"
 	"github.com/KotlinHero/intranet-agent/internal/logging"
 	"github.com/KotlinHero/intranet-agent/internal/runner"
 	"github.com/KotlinHero/intranet-agent/internal/service"
@@ -81,7 +82,7 @@ func usage() {
 用法:
   intranet-agent version
   intranet-agent keygen   [--out 路径]
-  intranet-agent init     --portal URL [--client-id ID --client-secret SECRET] [--ssh-path 路径] [--dir 目录]
+  intranet-agent init     --portal URL [--agent-token T] [--ssh-mode native|external] [--ssh-path 路径] [--known-hosts 路径] [--dir 目录]
   intranet-agent run      （前台运行；服务模式下由 SCM 调用）
   intranet-agent check | status | install | uninstall | logs | rollback   （M2）
 
@@ -125,7 +126,10 @@ func cmdKeygen(args []string) error {
 	}
 	authorized := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
 
-	fmt.Printf("私钥: %s\n\n把下面这行加到 A 上 tunnel 账号的 authorized_keys：\n\n%s\n\n", *out, authorized)
+	fmt.Printf("私钥: %s\n\n公钥（登记时由 agent 自动上报，不需要手工粘贴）：\n\n%s\n\n", *out, authorized)
+	if err := keyfile.WritePublic(*out); err != nil {
+		fmt.Printf("警告: 写 %s.pub 失败（不影响私钥）: %v\n", *out, err)
+	}
 	return nil
 }
 
@@ -133,10 +137,12 @@ func cmdKeygen(args []string) error {
 func cmdInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	portalURL := fs.String("portal", "", "门户地址，例如 https://intranet.example.com")
-	clientID := fs.String("client-id", "", "Cloudflare Access Service Token 的 Client ID")
-	clientSecret := fs.String("client-secret", "", "Cloudflare Access Service Token 的 Secret")
+	clientID := fs.String("client-id", "", "已废弃：Cloudflare Access Service Token 的 Client ID")
+	clientSecret := fs.String("client-secret", "", "已废弃：Cloudflare Access Service Token 的 Secret")
 	agentToken := fs.String("agent-token", "", "X-Agent-Token（可选，纵深防御）")
-	sshPath := fs.String("ssh-path", "", "ssh.exe 路径，例如 C:\\Program Files\\Git\\usr\\bin\\ssh.exe")
+	sshMode := fs.String("ssh-mode", config.SSHModeNative, "隧道实现：native（进程内，默认）| external（ssh.exe）")
+	sshPath := fs.String("ssh-path", "", "external 模式的 ssh.exe 路径，例如 C:\\Program Files\\Git\\usr\\bin\\ssh.exe")
+	knownHosts := fs.String("known-hosts", "", "known_hosts 路径（native 默认 <dir>\\known_hosts）")
 	keyPath := fs.String("key-path", "", "私钥路径（默认 <dir>\\id_ed25519）")
 	dir := fs.String("dir", config.DefaultDir(), "数据目录")
 	force := fs.Bool("force", false, "覆盖已存在的配置")
@@ -166,19 +172,28 @@ func cmdInit(args []string) error {
 		AccessClientSecret: *clientSecret,
 		AgentToken:         *agentToken,
 		AgentID:            id,
+		SSHMode:            *sshMode,
 		SSHPath:            *sshPath,
+		KnownHostsPath:     *knownHosts,
 		SSHKeyPath:         *keyPath,
 		LogLevel:           "info",
 	}
-	if c.SSHPath == "" {
+	if c.SSHMode == config.SSHModeExternal && c.SSHPath == "" {
 		c.SSHPath = `C:\Program Files\Git\usr\bin\ssh.exe`
+	}
+	c.ApplyDefaults(cfgPath)
+	if err := c.Validate(); err != nil {
+		return err
 	}
 	if err := c.Save(cfgPath); err != nil {
 		return err
 	}
 
-	fmt.Printf("已写入 %s\n  agentId: %s（主机 %s）\n  portal : %s\n  ssh    : %s\n",
-		cfgPath, c.AgentID, identity.Label(), c.Portal, c.SSHPath)
+	fmt.Printf("已写入 %s\n  agentId: %s（主机 %s）\n  portal : %s\n  sshMode: %s\n  known_hosts: %s\n",
+		cfgPath, c.AgentID, identity.Label(), c.Portal, c.SSHMode, c.KnownHostsPath)
+	if c.SSHMode == config.SSHModeExternal {
+		fmt.Printf("  ssh    : %s\n", c.SSHPath)
+	}
 	fmt.Println("\n下一步: intranet-agent check（诊断连通性）")
 	return nil
 }
