@@ -1,0 +1,108 @@
+name: build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write # tag 构建要传 Release
+
+jobs:
+  build:
+    name: 构建 windows/amd64 + 386
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # git describe 需要 tag
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: |
+          out=$(gofmt -l . || true)
+          if [[ -n "$out" ]]; then echo "::error::以下文件未 gofmt：$out"; exit 1; fi
+      - run: go vet ./...
+      - run: go test ./...
+
+      # 版本号方案（必须这样，portal 的 agentdist.CompareVersions 只比前 3 段数字、
+      # 后缀按字典序）：合并到 main 用 0.4.<run_number>（仓库级单调递增），
+      # 打 tag 时用 tag 的值。绝不要用 0.4.0-dev.9 这类后缀 —— 它与 .12 比较时会判错。
+      - id: ver
+        name: 决定版本号
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            v="${GITHUB_REF_NAME#v}"
+          else
+            v="0.4.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "版本: $v"
+
+      - name: 构建（带默认门户地址）
+        env:
+          V: ${{ steps.ver.outputs.version }}
+          PORTAL: ${{ vars.PORTAL_URL }}
+        run: |
+          make VERSION="$V" PORTAL="$PORTAL" build build386
+          mkdir -p out
+          cp dist/intranet-agent.exe     "out/intranet-agent-${V}-windows-amd64.exe"
+          cp dist/intranet-agent-386.exe "out/intranet-agent-${V}-windows-386.exe"
+
+      - name: 校验产物（架构 + 大小 + sha256）
+        env:
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          amd64="out/intranet-agent-${V}-windows-amd64.exe"
+          x386="out/intranet-agent-${V}-windows-386.exe"
+          file "$amd64" | grep -q 'x86-64' || { echo "::error::amd64 产物架构不对"; exit 1; }
+          file "$x386"  | grep -q 'Intel 80386' || { echo "::error::386 产物架构不对"; exit 1; }
+          for f in "$amd64" "$x386"; do
+            sz=$(stat -c %s "$f")
+            [[ $sz -gt 1000000 ]] || { echo "::error::$f 只有 $sz 字节"; exit 1; }
+          done
+          sha256sum out/*.exe | tee out/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intranet-agent-${{ steps.ver.outputs.version }}
+          path: out/*
+
+      - name: 配置 SSH
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "${{ secrets.DEPLOY_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      # 门户的 /agent 页面与自动更新都读 <data>/agent/，落地即可见（不复位容器）。
+      # 不带命令的 ssh → A 上走强制命令 /usr/local/bin/agent-receive（校验文件名后原子落盘）。
+      - name: 上传到门户
+        if: (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && vars.DEPLOY_ENABLED != 'false'
+        run: |
+          tar -C out -cf - ./*.exe | ssh -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=15 -o ServerAliveInterval=15 \
+            "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}"
+
+      # tag 构建额外留一份在 GitHub Releases（A 在国内拉不动 GitHub，这里只做异地备份）
+      - name: 附到 Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --notes "intranet-agent ${GITHUB_REF_NAME}" \
+            out/*.exe out/SHA256SUMS.txt 2>/dev/null || \
+          gh release upload "${GITHUB_REF_NAME}" out/*.exe out/SHA256SUMS.txt --clobber

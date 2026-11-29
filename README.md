@@ -137,6 +137,26 @@ go test ./...     # 纯逻辑 + native 转发的进程内 SSH 集成测试
 交叉编译同样可行：`GOOS=windows GOARCH=amd64 go build ./cmd/agent`，不需要 CGO。
 native 模式走 Go 自己的 crypto/SSH 实现，不依赖 Win7 的 SChannel 或外部 OpenSSH。
 
+## 发布（GitHub Actions）
+
+合并 PR 到 `main` 后自动：`gofmt`/`go vet`/`go test` → 构建 amd64 + 386 →
+校验 PE 架构与大小 → 通过 ssh 把两个 exe 推到门户的 `<data>/agent/`。
+门户 `/agent` 页面和 agent 自动更新立刻能看到（agentdist 每次请求重扫目录，不复位容器）。
+
+产物文件名必须符合 `intranet-agent-<版本>-windows-<arch>.exe`，否则 A 侧接收器会拒收。
+
+**版本号**：合并到 main 用 `0.4.<GITHUB_RUN_NUMBER>`（仓库级单调递增）；打 tag `vX.Y.Z` 时用
+tag 值，并额外附一份 GitHub Release。不要用 `0.4.0-dev.9` 这类后缀 —— 门户的
+`agentdist.CompareVersions` 只比前 3 段数字、后缀按字典序（`dev.9 > dev.12`），会导致永不升级。
+
+需要配置的仓库 Secrets / Variables（详见 portal 仓库 README 的"自动构建与部署"）：
+
+| 名称 | 类型 | 说明 |
+|---|---|---|
+| `DEPLOY_HOST` / `DEPLOY_USER` / `DEPLOY_SSH_KEY` / `DEPLOY_KNOWN_HOSTS` | Secret | A 的地址与部署密钥（`deploy` 用户，强制命令，无 shell） |
+| `PORTAL_URL` | Variable | `https://<门户域名>`，编译进 exe 当安装时的默认值 |
+| `DEPLOY_ENABLED` | Variable | 设为 `false` 可一键停止上传 |
+
 ## 部署（一键）
 
 **产物就是安装器**：agent 是控制台子系统程序，双击即弹终端。门户登录后的 `/agent` 页面

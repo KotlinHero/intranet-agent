@@ -27,6 +27,10 @@ make build        # dist/intranet-agent.exe（windows/amd64）
 make build386     # 32 位（老机器）
 make vet fmt
 go test ./...     # 纯逻辑 + native 转发的进程内 SSH 集成测试
+
+# CI（.github/workflows/build.yml）等价命令：把默认门户地址编进去
+make VERSION=0.4.37 PORTAL=https://intranet.example.com build build386
+# 产物必须改名成 intranet-agent-<版本>-windows-<arch>.exe 才能被门户认出来
 ```
 
 产物 ~8MB，零运行时依赖。本机日常命令：
@@ -53,6 +57,9 @@ internal/runner/     主循环：登记 → 拉期望 → 写 known_hosts → �
 internal/update/     下载→校验→改名替换→退出2；计数回滚
 internal/logging/    分级日志 + 文件轮转（无 slog）
 internal/service/    x/sys/windows/svc 外壳
+internal/installer/  一键安装的 5 步（幂等）；服务操作抽成接口便于单测
+internal/console/    控制台：UTF-8 代码页、自提权、问答、等回车
+.github/workflows/   CI：合并 main 自动构建双架构并上传到门户 data/agent/
 ```
 
 ## 硬规则（改了会出事）
@@ -85,6 +92,16 @@ internal/service/    x/sys/windows/svc 外壳
 - 子进程必须在 Job Object 里（`KILL_ON_JOB_CLOSE`）。Windows 子进程默认不随父进程退出，
   agent 被杀后 ssh 变孤儿会占着 A 的端口，下次启动必失败。
 - `cmd.Wait()` 只能调一次：`sshtunnel.Running` 在 `Start` 里就起了等待 goroutine。
+
+## 发布（CI）
+
+合并到 main 后 `.github/workflows/build.yml` 自动：gofmt/vet/test → 构建 amd64+386 →
+校验 PE 架构与大小 → `ssh` 把两个 exe 推到 A 的 `/opt/intranet-portal/data/agent/`。
+门户 `/agent` 页面与自动更新立刻可见（agentdist 每次请求都重扫目录，不用重启容器）。
+
+**版本号必须单调**：`0.4.<GITHUB_RUN_NUMBER>`（tag 构建用 tag 值）。不要用
+`0.4.0-dev.9` 这种后缀 —— 门户的 `agentdist.CompareVersions` 只比前 3 段数字、
+后缀按字典序比较，`dev.9 > dev.12` 会导致**永远不升级**（详见 portal 侧 TODO）。
 
 ## 坑（都踩过）
 
