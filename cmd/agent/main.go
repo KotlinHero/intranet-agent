@@ -6,9 +6,6 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,9 +15,8 @@ import (
 	"strings"
 	"syscall"
 
-	"golang.org/x/crypto/ssh"
-
 	"github.com/KotlinHero/intranet-agent/internal/config"
+	"github.com/KotlinHero/intranet-agent/internal/console"
 	"github.com/KotlinHero/intranet-agent/internal/identity"
 	"github.com/KotlinHero/intranet-agent/internal/keyfile"
 	"github.com/KotlinHero/intranet-agent/internal/logging"
@@ -33,9 +29,18 @@ import (
 var version = "dev"
 
 func main() {
+	// 不带参数 = 双击安装。有控制台就走交互式 setup；从脚本/计划任务里跑
+	// （没有控制台、没法问答）就打印用法退出，避免“莫名其妙开始装”。
 	if len(os.Args) < 2 {
-		usage()
-		os.Exit(2)
+		if !console.HasConsole() {
+			usage()
+			os.Exit(2)
+		}
+		if err := cmdSetup(nil); err != nil {
+			fmt.Fprintln(os.Stderr, "错误:", err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	var err error
@@ -44,6 +49,8 @@ func main() {
 		fmt.Println(version)
 	case "keygen":
 		err = cmdKeygen(os.Args[2:])
+	case "setup":
+		err = cmdSetup(os.Args[2:])
 	case "init":
 		err = cmdInit(os.Args[2:])
 	case "run":
@@ -80,18 +87,22 @@ func usage() {
 	fmt.Fprint(os.Stderr, `intranet-agent —— 内网站点隧道 agent
 
 用法:
+  intranet-agent                   双击安装（交互式，等于 setup）
+  intranet-agent setup   [--portal URL] [--agent-token T] [--dir 目录]
+                         [--force] [--yes] [--skip-probe]
   intranet-agent version
-  intranet-agent keygen   [--out 路径]
-  intranet-agent init     --portal URL [--agent-token T] [--ssh-mode native|external] [--ssh-path 路径] [--known-hosts 路径] [--dir 目录]
-  intranet-agent run      （前台运行；服务模式下由 SCM 调用）
-  intranet-agent check | status | install | uninstall | logs | rollback   （M2）
+  intranet-agent keygen  [--out 路径]
+  intranet-agent init    --portal URL [--agent-token T] [--ssh-mode native|external]
+                         [--ssh-path 路径] [--known-hosts 路径] [--dir 目录]
+  intranet-agent run     （前台运行；服务模式下由 SCM 调用）
+  intranet-agent check | status | install | uninstall | logs | rollback
 
 agent.json 默认路径: `+config.Path()+`
 `)
 }
 
 // cmdKeygen 生成 ed25519 密钥，私钥写文件（OpenSSH 格式），公钥打印到 stdout。
-// 公钥直接贴到 A 上 tunnel 账号的 authorized_keys —— M2 起改为 agent 自动上报给门户。
+// 公钥不需要手工粘贴：agent 启动时会自己上报给门户。
 func cmdKeygen(args []string) error {
 	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
 	out := fs.String("out", filepath.Join(config.DefaultDir(), "id_ed25519"), "私钥输出路径")
@@ -99,37 +110,11 @@ func cmdKeygen(args []string) error {
 		return err
 	}
 
-	if _, err := os.Stat(*out); err == nil {
-		return fmt.Errorf("%s 已存在，先备份再删除", *out)
-	}
-	if err := os.MkdirAll(filepath.Dir(*out), 0o700); err != nil {
-		return err
-	}
-
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	pub, err := keyfile.Generate(*out)
 	if err != nil {
 		return err
 	}
-
-	// OpenSSH 私钥格式：Win7 上 Git Bash 的 ssh.exe 能直接读。
-	block, err := ssh.MarshalPrivateKey(priv, "intranet-agent")
-	if err != nil {
-		return fmt.Errorf("序列化私钥失败: %w", err)
-	}
-	if err := os.WriteFile(*out, pem.EncodeToMemory(block), 0o600); err != nil {
-		return err
-	}
-
-	sshPub, err := ssh.NewPublicKey(pub)
-	if err != nil {
-		return err
-	}
-	authorized := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
-
-	fmt.Printf("私钥: %s\n\n公钥（登记时由 agent 自动上报，不需要手工粘贴）：\n\n%s\n\n", *out, authorized)
-	if err := keyfile.WritePublic(*out); err != nil {
-		fmt.Printf("警告: 写 %s.pub 失败（不影响私钥）: %v\n", *out, err)
-	}
+	fmt.Printf("私钥: %s\n\n公钥（登记时由 agent 自动上报，不需要手工粘贴）：\n\n%s\n\n", *out, pub)
 	return nil
 }
 
