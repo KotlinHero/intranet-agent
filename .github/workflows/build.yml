@@ -66,8 +66,18 @@ jobs:
         run: |
           amd64="out/intranet-agent-${V}-windows-amd64.exe"
           x386="out/intranet-agent-${V}-windows-386.exe"
-          file "$amd64" | grep -q 'x86-64' || { echo "::error::amd64 产物架构不对"; exit 1; }
-          file "$x386"  | grep -q 'Intel 80386' || { echo "::error::386 产物架构不对"; exit 1; }
+          ls -l out
+          for f in "$amd64" "$x386"; do echo "$f -> $(file -b "$f")"; done
+          # 直接读 PE 头：0x8664=amd64，0x014c=i386（file 的输出格式随版本变化，不可靠）
+          pe_machine() {
+            off=$(od -An -tu4 -j 60 -N4 "$1" | tr -cd "0-9")
+            od -An -tx1 -j $((off + 4)) -N2 "$1" | tr -cd "0-9a-f"
+          }
+          amd64_m=$(pe_machine "$amd64")
+          x386_m=$(pe_machine "$x386")
+          echo "PE machine: amd64=$amd64_m 386=$x386_m"
+          [[ "$amd64_m" == "6486" ]] || { echo "::error::amd64 产物架构不对（machine=$amd64_m）"; exit 1; }
+          [[ "$x386_m" == "4c01" ]] || { echo "::error::386 产物架构不对（machine=$x386_m）"; exit 1; }
           for f in "$amd64" "$x386"; do
             sz=$(stat -c %s "$f")
             [[ $sz -gt 1000000 ]] || { echo "::error::$f 只有 $sz 字节"; exit 1; }
