@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 )
@@ -21,8 +22,8 @@ func HasConsole() bool {
 	return fi.Mode()&os.ModeCharDevice != 0
 }
 
-// EnableUTF8 在非 Windows 上是空操作（终端本来就是 UTF-8）。
-func EnableUTF8() {}
+// Stdout 在非 Windows 上就是 os.Stdout（终端本来就是 UTF-8）。
+func Stdout() io.Writer { return os.Stdout }
 
 // IsElevated 在非 Windows 上恒为 true。
 func IsElevated() bool { return true }

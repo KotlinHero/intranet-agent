@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -42,9 +43,26 @@ func cmdSetup(args []string) error {
 	}
 
 	interactive := console.HasConsole() && !*assumeYes
+
+	// 先开日志：双击后窗口一片空白时（Win7 光栅字体、UAC 交接失败等），
+	// 这份文件是唯一能拿到的证据。
+	logFile, logPath, closeLog := openInstallLog(*dir)
+	defer closeLog()
+
+	out := console.Stdout()
+	if logFile != nil {
+		out = io.MultiWriter(console.Stdout(), logFile)
+		fmt.Fprintf(logFile, "\n===== %s intranet-agent %s %s/%s admin=%v interactive=%v\n",
+			time.Now().Format(time.RFC3339), version, runtime.GOOS, runtime.GOARCH, console.IsElevated(), interactive)
+		fmt.Fprintf(logFile, "args=%q\n", os.Args[1:])
+	}
+
 	if interactive {
-		console.EnableUTF8()
-		fmt.Printf("\n=== intranet-agent 安装程序  %s (%s/%s) ===\n\n", version, runtime.GOOS, runtime.GOARCH)
+		fmt.Fprintf(out, "\n=== intranet-agent 安装程序  %s (%s/%s) ===\n", version, runtime.GOOS, runtime.GOARCH)
+		if logPath != "" {
+			fmt.Fprintf(out, "（过程同时写入 %s）\n", logPath)
+		}
+		fmt.Fprintln(out)
 	}
 
 	// 非交互模式下先把参数错误报出来，别让用户为了"缺 --portal"去提权。
@@ -57,7 +75,7 @@ func cmdSetup(args []string) error {
 		if !interactive {
 			return errors.New("需要管理员权限（请在管理员命令行里运行）")
 		}
-		fmt.Println("需要管理员权限，正在请求提升（会弹出 UAC 确认）…")
+		fmt.Fprintln(out, "需要管理员权限，正在请求提升（会弹出 UAC 确认）…")
 		if err := console.RelaunchElevated(os.Args[1:]); err != nil {
 			return fmt.Errorf("提升权限失败，请右键选择“以管理员身份运行”: %w", err)
 		}
@@ -99,7 +117,7 @@ func cmdSetup(args []string) error {
 			cfgPath = filepath.Join(*dir, config.FileName)
 			cur, _ = config.Load(cfgPath)
 		}
-		fmt.Println()
+		fmt.Fprintln(out)
 	}
 
 	if strings.TrimSpace(*portalURL) == "" {
@@ -120,32 +138,50 @@ func cmdSetup(args []string) error {
 		Portal:     *portalURL,
 		AgentToken: *agentToken,
 		Force:      *force,
-		Out:        os.Stdout,
+		Out:        out,
 		Svc:        winService{},
 		Probe:      probe,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "\n安装未完成: %v\n", err)
+		fmt.Fprintf(out, "\n安装未完成: %v\n", err)
+		if logPath != "" {
+			fmt.Fprintf(out, "详细过程见 %s\n", logPath)
+		}
 		if interactive {
 			console.Pause("\n按回车关闭窗口…")
 		}
 		return err
 	}
 
-	fmt.Printf("\n完成。agentId=%s\n", rep.AgentID)
-	fmt.Printf("  门户    : %s\n", strings.TrimRight(*portalURL, "/"))
-	fmt.Printf("  数据目录: %s\n", *dir)
-	fmt.Printf("  服务    : intranet-agent = %s\n", firstNonEmpty(rep.ServiceState, "已启动"))
+	fmt.Fprintf(out, "\n完成。agentId=%s\n", rep.AgentID)
+	fmt.Fprintf(out, "  门户    : %s\n", strings.TrimRight(*portalURL, "/"))
+	fmt.Fprintf(out, "  数据目录: %s\n", *dir)
+	fmt.Fprintf(out, "  服务    : intranet-agent = %s\n", firstNonEmpty(rep.ServiceState, "已启动"))
 	if rep.ProbeErr != nil {
-		fmt.Printf("  诊断    : 未通过（%v）\n", rep.ProbeErr)
-		fmt.Println("            服务已经在跑，会自动重试；先用 `intranet-agent check` 看细节。")
+		fmt.Fprintf(out, "  诊断    : 未通过（%v）\n", rep.ProbeErr)
+		fmt.Fprintln(out, "            服务已经在跑，会自动重试；先用 `intranet-agent check` 看细节。")
 	}
-	fmt.Printf("\n回到门户网页：刷新后顶部会显示这台 agent（%s），\n新增站点时不需要手填这个 ID。\n", rep.AgentID)
+	fmt.Fprintf(out, "\n回到门户网页：刷新后顶部会显示这台 agent（%s），\n新增站点时不需要手填这个 ID。\n", rep.AgentID)
 
 	if interactive {
 		console.Pause("\n按回车关闭窗口…")
 	}
 	return nil
+}
+
+// openInstallLog 打开安装日志。数据目录不可写（非管理员）时退到 %TEMP%。
+// 返回空路径表示日志不可用，不影响安装本身。
+func openInstallLog(dir string) (*os.File, string, func()) {
+	noop := func() {}
+	target := filepath.Join(dir, "install.log")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		target = filepath.Join(os.TempDir(), "intranet-agent-install.log")
+	}
+	f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, "", noop
+	}
+	return f, target, func() { f.Close() }
 }
 
 // probePortal 做一次"能拉到期望状态 + 能用密钥登录 A 并申请端口"的验证。

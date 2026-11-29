@@ -2,17 +2,21 @@
 
 // Package console 处理"双击 exe 装自己"时躲不开的三件事：
 //
-//  1. 控制台代码页 —— Win7 中文版是 cp936，Go 写出去的是 UTF-8，不切就是乱码；
+//  1. 输出编码 —— Win7 中文版的控制台是 cp936，Go 写出去的是 UTF-8：直接写会乱码；
+//     把代码页切成 65001 又会在 Win7 的默认光栅字体下**整屏不渲染**（实测白屏）。
+//     所以这里不走代码页，改为 WriteConsoleW（UTF-8 → UTF-16）直接写 Unicode，
+//     既不改用户的控制台设置，也不依赖字体是不是 TrueType。
 //  2. 权限 —— 注册服务必须管理员，非管理员时自己拉一个提权的自己；
 //  3. 交互 —— 问几个问题、隐藏令牌输入、结束时等回车（否则窗口一闪而过）。
 package console
 
 import (
 	"bufio"
-	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -21,30 +25,59 @@ import (
 var (
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
-	procGetConsoleWindow   = kernel32.NewProc("GetConsoleWindow")
-	procSetConsoleOutputCP = kernel32.NewProc("SetConsoleOutputCP")
-	procSetConsoleCP       = kernel32.NewProc("SetConsoleCP")
-
-	// 输入回显是控制台输入模式的一位，x/sys 没有包，直接调。
-	procGetConsoleMode = kernel32.NewProc("GetConsoleMode")
-	procSetConsoleMode = kernel32.NewProc("SetConsoleMode")
+	procGetConsoleWindow = kernel32.NewProc("GetConsoleWindow")
+	procGetConsoleMode   = kernel32.NewProc("GetConsoleMode")
+	procSetConsoleMode   = kernel32.NewProc("SetConsoleMode")
+	procWriteConsoleW    = kernel32.NewProc("WriteConsoleW")
 )
 
 const enableEchoInput = 0x0004
 
-// HasConsole 判断当前进程是否挂着控制台窗口（双击 = 有；服务/管道 = 没有）。
+// HasConsole 判断当前进程是否挂着真实控制台窗口（双击 = 有；服务/管道/mintty = 没有）。
 func HasConsole() bool {
 	h, _, _ := procGetConsoleWindow.Call()
 	return h != 0
 }
 
-// EnableUTF8 把控制台切到 UTF-8（65001）。没有控制台时是空操作。
-func EnableUTF8() {
-	if !HasConsole() {
-		return
+// consoleWriter 把 UTF-8 直接按 Unicode 写进控制台，绕开代码页。
+type consoleWriter struct {
+	h windows.Handle
+}
+
+func (w consoleWriter) Write(p []byte) (int, error) {
+	u := utf16.Encode([]rune(string(p)))
+	if len(u) == 0 {
+		return len(p), nil
 	}
-	_, _, _ = procSetConsoleOutputCP.Call(65001)
-	_, _, _ = procSetConsoleCP.Call(65001)
+	var written uint32
+	r, _, _ := procWriteConsoleW.Call(
+		uintptr(w.h),
+		uintptr(unsafe.Pointer(&u[0])),
+		uintptr(len(u)),
+		uintptr(unsafe.Pointer(&written)),
+		0,
+	)
+	if r == 0 {
+		// 控制台被重定向（管道/文件）或句柄不可写：退回普通写。
+		return os.Stdout.Write(p)
+	}
+	return len(p), nil
+}
+
+// Stdout 返回适合往控制台写中文的 io.Writer。
+//
+// 真控制台 → WriteConsoleW（UTF-8 → UTF-16，不受代码页与字体影响）；
+// 重定向/管道 → 原样写 UTF-8 字节（日志、CI 都是这种）。
+func Stdout() io.Writer {
+	h, err := windows.GetStdHandle(windows.STD_OUTPUT_HANDLE)
+	if err != nil || h == windows.InvalidHandle {
+		return os.Stdout
+	}
+	var mode uint32
+	if r, _, _ := procGetConsoleMode.Call(uintptr(h), uintptr(unsafe.Pointer(&mode))); r == 0 {
+		return os.Stdout // 不是控制台（被重定向或伪终端）
+	}
+	return consoleWriter{h: h}
 }
 
 // IsElevated 判断当前进程是否已提权（UAC 视角，不是"是否在 Administrators 组"）。
@@ -116,10 +149,11 @@ var stdin = bufio.NewReader(os.Stdin)
 
 // Prompt 读一行输入，空输入时返回 def。
 func Prompt(label, def string) (string, error) {
+	out := Stdout()
 	if def != "" {
-		fmt.Printf("%s [%s]: ", label, def)
+		fmt.Fprintf(out, "%s [%s]: ", label, def)
 	} else {
-		fmt.Printf("%s: ", label)
+		fmt.Fprintf(out, "%s: ", label)
 	}
 	line, err := stdin.ReadString('\n')
 	if err != nil && strings.TrimSpace(line) == "" {
@@ -133,13 +167,14 @@ func Prompt(label, def string) (string, error) {
 
 // PromptSecret 读一行输入并尽量关闭回显（令牌不该留在屏幕上）。
 func PromptSecret(label string) (string, error) {
-	fmt.Printf("%s: ", label)
+	out := Stdout()
+	fmt.Fprintf(out, "%s: ", label)
 	restore := disableEcho()
 	line, err := stdin.ReadString('\n')
 	if restore != nil {
 		restore()
 	}
-	fmt.Println()
+	fmt.Fprintf(out, "\n")
 	if err != nil && strings.TrimSpace(line) == "" {
 		return "", err
 	}
@@ -151,7 +186,7 @@ func Pause(label string) {
 	if !HasConsole() {
 		return
 	}
-	fmt.Print(label)
+	fmt.Fprintf(Stdout(), "%s", label)
 	_, _ = stdin.ReadString('\n')
 }
 
@@ -169,6 +204,3 @@ func disableEcho() (restore func()) {
 		_, _, _ = procSetConsoleMode.Call(uintptr(h), uintptr(mode))
 	}
 }
-
-// ErrNoConsole 表示当前进程没有控制台，交互式安装无法进行。
-var ErrNoConsole = errors.New("当前进程没有控制台，无法交互式安装")
