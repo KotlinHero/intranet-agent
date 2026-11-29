@@ -16,6 +16,14 @@ import (
 // FileName 是配置文件名。
 const FileName = "agent.json"
 
+// SSH 隧道的两种实现：
+//   - native：进程内用 golang.org/x/crypto/ssh 做 tcpip-forward（默认，零外部依赖）
+//   - external：起 Git Bash 的 ssh.exe（旧实现，保留一版做回退）
+const (
+	SSHModeNative   = "native"
+	SSHModeExternal = "external"
+)
+
 // Config 对应 agent.json。
 type Config struct {
 	Portal             string `json:"portal"`                   // https://intranet.example.com
@@ -23,7 +31,8 @@ type Config struct {
 	AccessClientSecret string `json:"accessClientSecret"`       // 与上者配对，等同口令，注意 ACL
 	AgentID            string `json:"agentId"`                  // 缺省由 MachineGuid 派生
 	AgentToken         string `json:"agentToken,omitempty"`     // X-Agent-Token（agent 接口共享令牌）
-	SSHPath            string `json:"sshPath"`                  // Win7 上通常要显式给（Git Bash 的 ssh.exe）
+	SSHMode            string `json:"sshMode,omitempty"`        // native（默认）| external
+	SSHPath            string `json:"sshPath"`                  // external 模式下的 ssh.exe；native 不需要
 	SSHKeyPath         string `json:"sshKeyPath"`               // 私钥文件
 	KnownHostsPath     string `json:"knownHostsPath,omitempty"` // 由 portal 下发写入，避免 TOFU
 	LogLevel           string `json:"logLevel,omitempty"`       // debug|info|warn|error
@@ -58,6 +67,7 @@ func Load(path string) (*Config, error) {
 	if err := json.Unmarshal(b, &c); err != nil {
 		return nil, fmt.Errorf("解析 %s 失败: %w", path, err)
 	}
+	c.ApplyDefaults(path)
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
@@ -102,8 +112,30 @@ func (c *Config) Save(path string) error {
 	return os.Rename(tmpName, path)
 }
 
+// ApplyDefaults 补齐默认值。path 是配置文件路径，用来派生 known_hosts 位置。
+// 注意：只在 Load/init 里调用，Save 前由调用方负责，避免把临时值写回去。
+func (c *Config) ApplyDefaults(path string) {
+	if strings.TrimSpace(c.SSHMode) == "" {
+		c.SSHMode = SSHModeNative
+	}
+	c.SSHMode = strings.ToLower(strings.TrimSpace(c.SSHMode))
+	if c.SSHMode == SSHModeNative && strings.TrimSpace(c.KnownHostsPath) == "" {
+		c.KnownHostsPath = filepath.Join(filepath.Dir(path), "known_hosts")
+	}
+}
+
+// Native 表示走进程内 SSH。
+func (c *Config) Native() bool { return c.SSHMode == SSHModeNative }
+
 // Validate 做最基本的完整性检查（不校验远端可达性，那是 check 的事）。
 func (c *Config) Validate() error {
+	if c.SSHMode == "" {
+		c.SSHMode = SSHModeNative
+	}
+	if c.SSHMode != SSHModeNative && c.SSHMode != SSHModeExternal {
+		return fmt.Errorf("sshMode 只能是 %s 或 %s，收到 %q", SSHModeNative, SSHModeExternal, c.SSHMode)
+	}
+
 	var missing []string
 	if strings.TrimSpace(c.Portal) == "" {
 		missing = append(missing, "portal")
@@ -111,11 +143,14 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.AgentID) == "" {
 		missing = append(missing, "agentId")
 	}
-	if strings.TrimSpace(c.SSHPath) == "" {
-		missing = append(missing, "sshPath")
+	if c.SSHMode == SSHModeExternal && strings.TrimSpace(c.SSHPath) == "" {
+		missing = append(missing, "sshPath（external 模式）")
 	}
 	if strings.TrimSpace(c.SSHKeyPath) == "" {
 		missing = append(missing, "sshKeyPath")
+	}
+	if c.SSHMode == SSHModeNative && strings.TrimSpace(c.KnownHostsPath) == "" {
+		missing = append(missing, "knownHostsPath（native 模式）")
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("agent.json 缺少字段: %s", strings.Join(missing, ", "))
@@ -124,7 +159,7 @@ func (c *Config) Validate() error {
 		// 本地联调例外：127.0.0.1 / localhost 允许 http（线上必须 https）
 		local := strings.HasPrefix(c.Portal, "http://127.0.0.1") || strings.HasPrefix(c.Portal, "http://localhost")
 		if !local {
-			return errors.New("portal 必须是 https:// 开头（Access Service Token 不能走明文）")
+			return errors.New("portal 必须是 https:// 开头（agent token 不能走明文）")
 		}
 	}
 	if c.LogLevel == "" {

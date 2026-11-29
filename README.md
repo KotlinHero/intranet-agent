@@ -1,12 +1,12 @@
 # intranet-agent
 
 内网站点机（那台 Win7 台式机）上的常驻服务：从门户拉取"这台机器应该对外提供哪些站点"，
-把它们各自拉成一条 `ssh -N -R 127.0.0.1:<port>:<内网地址>` 隧道，并上报状态。
+把它们各自拉成一条 `ssh -R 127.0.0.1:<port>:<内网地址>` 隧道，并上报状态。
 
 **没有图形界面。** 站点管理在门户网页上做，这里只负责"收敛到期望状态"。
 
 ```
-portal ──GET /api/agent/desired（长轮询）──▶ agent ──diff──▶ N 条 ssh -R 进程
+portal ──GET /api/agent/desired（长轮询）──▶ agent ──diff──▶ N 条远程转发
    ▲                                          │
    └──────────POST /api/agent/status──────────┘
 ```
@@ -17,8 +17,8 @@ portal ──GET /api/agent/desired（长轮询）──▶ agent ──diff─�
 |---|---|
 | **Go 1.20** | 最后一个支持 Windows 7 的版本。`go.mod` 里那行**不要动**。 |
 | **不能用 `log/slog`、`slices`、`maps`、内建 `min`/`max`** | 都是 1.21+ 的东西，编译会过但语义/兼容性会把人带沟里 |
-| **只用标准库 + `golang.org/x/sys`** | 单 exe、零运行时依赖才有意义；依赖越少，医院机器上越不容易出事 |
-| **子进程必须隐藏窗口** | 服务里 `exec.Command` 起 `ssh.exe` 不带 `HideWindow`，会闪黑框（见 `internal/sshtunnel`） |
+| **只用标准库 + `golang.org/x/sys` + `golang.org/x/crypto`** | 单 exe、零运行时依赖才有意义；依赖越少，医院机器上越不容易出事 |
+| **native 模式不依赖外部 ssh** | 进程内用 `x/crypto/ssh` 做 `tcpip-forward`；Git for Windows 只是 external 回退模式的可选项 |
 | **零入站** | agent 不监听任何端口，只出站：`portal:443` 和 `A:22` |
 
 ## 当前状态
@@ -28,18 +28,131 @@ portal ──GET /api/agent/desired（长轮询）──▶ agent ──diff─�
 | `go.mod` 钉 1.20 + 目录骨架 | ✅ |
 | 配置（`agent.json`，原子写） | ✅ |
 | 身份（`MachineGuid` → 8 位 agentId） | ✅ |
-| `keygen`（生成 ed25519 密钥并打印 OpenSSH 公钥） | ✅ |
-| `ssh` 子进程封装（隐藏窗口、可停） | ✅ |
+| `keygen`（生成 ed25519 密钥、写 `.pub`） | ✅ |
+| **native 隧道（进程内 SSH 远程转发）** | ✅ 默认 |
+| external 隧道（`ssh.exe`，旧实现回退） | ✅ 保留 |
 | 门户客户端（`desired` 长轮询 / `status` / `register`） | ✅ |
-| 调和循环（期望状态 → 进程集合，指数退避，状态上报） | ✅ |
+| 调和循环（期望状态 → 连接集合，指数退避，状态上报） | ✅ |
 | Windows 服务（`svc.Run` + `install`/`uninstall` + 崩溃自动重启） | ✅ |
-| `check` / `status` 诊断 | ✅ |
-| 孤儿进程治理（Job Object：agent 死掉时 ssh 一起死） | ✅ |
-| 子进程 stderr 回传（认证失败 / 端口被占能看出来） | ✅ |
+| `check` / `status` 诊断（含真实 SSH 探测） | ✅ |
 | 自动更新（下载→sha256→改名替换→退出2→SCM 拉起，失败两次回滚） | ✅ |
 | `logs`（含 -f 跟踪）/ `rollback` | ✅ |
 
-### 自动更新的行为
+## SSH 实现：native（默认）vs external
+
+### native（推荐，默认）
+
+- 用 `golang.org/x/crypto/ssh` 的 `Client.Listen("tcp", "127.0.0.1:<port>")` 发起
+  `tcpip-forward`，等价于 `ssh -R`；Accept 到 A 上进来的连接后，从本机
+  `net.Dial` 到内网 target，双向拷贝。
+- **不需要 Git for Windows、ssh.exe、ssh-keygen**，服务里也没有子进程，
+  不再需要 Job Object / HideWindow / 孤儿进程治理。
+- **主机密钥**：门户在 `desired.uplink.hostKeys` 里下发 A 的 host key，agent 写
+  `known_hosts` 后严格校验；门户没配时退回 TOFU（首次接受并记录，之后严格）。
+  密钥不匹配会直接失败并在状态里报出来。
+- **keepalive**：每 15s 发 `keepalive@openssh.com`，连续 3 次失败或 10s 无响应就断开，
+  由 reconcile 退避重连。
+- **半关闭**：双向拷贝使用 `CloseWrite`，避免 HTTP keep-alive/大文件导出卡住。
+- **一条隧道一个 `ssh.Client`**：某条端口绑定失败或断开不影响其他站点。
+
+### external（旧实现，回退用）
+
+`agent.json` 里 `"sshMode": "external"` 时，起 Git Bash 的 `ssh.exe`：
+
+```
+ssh -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 ...
+    -R 127.0.0.1:<port>:<target> tunnel@A
+```
+
+只有这个模式需要 `sshPath`，也只有这个模式保留 Job Object（`KILL_ON_JOB_CLOSE`）
+和 `CREATE_NO_WINDOW`。Win7 上 Git for Windows 最后可用的版本是 **2.46.2**。
+
+### 配置里的相关字段
+
+```json
+{
+  "sshMode": "native",
+  "sshPath": "C:\\Program Files\\Git\\usr\\bin\\ssh.exe",
+  "sshKeyPath": "C:\\ProgramData\\intranet-agent\\id_ed25519",
+  "knownHostsPath": "C:\\ProgramData\\intranet-agent\\known_hosts"
+}
+```
+
+- `sshMode` 缺省 `native`；改 `external` 可回退。
+- native 缺省 `knownHostsPath = <配置目录>/known_hosts`。
+- `sshPath` 在 native 下忽略。
+
+## CLI
+
+```
+intranet-agent version
+intranet-agent keygen      [--out 路径]
+intranet-agent init        --portal URL [--agent-token T] [--ssh-mode native|external]
+                           [--ssh-path 路径] [--known-hosts 路径] [--dir 目录]
+intranet-agent check       诊断：配置 / 私钥 / 门户 / SSH 握手 / 端口转发权限
+intranet-agent install     注册并启动 Windows 服务（管理员）
+intranet-agent uninstall   停止并移除服务（管理员）
+intranet-agent status      打印各站点隧道状态
+intranet-agent logs        [-f]
+intranet-agent rollback
+intranet-agent run         前台运行（调试用，服务内部也走这条）
+```
+
+`keygen` 会同时写 `<私钥>.pub`；登记时 agent 从私钥在进程内推导公钥，
+不再依赖 `ssh-keygen`。
+
+## 目录
+
+```
+cmd/agent/             CLI 入口与子命令分发
+internal/config/       agent.json（原子写）
+internal/identity/     MachineGuid → agentId
+internal/keyfile/      私钥解析 / 公钥推导（进程内）
+internal/sshtunnel/    native（x/crypto/ssh）+ external（ssh.exe）两种实现
+internal/reconcile/    每站点一个 supervisor：退避重启、3s 健康判定
+internal/portal/       门户客户端（desired / status / register / download）
+internal/runner/       主循环：登记 → 拉期望 → 收敛 → 上报；写 known_hosts
+internal/update/       下载→校验→改名替换→退出2；计数回滚
+internal/logging/      分级日志 + 文件轮转（无 slog）
+internal/service/      x/sys/windows/svc 外壳
+```
+
+## 构建
+
+```bash
+make build        # dist/intranet-agent.exe（windows/amd64）
+make build386     # 32 位（老机器）
+make vet fmt
+go test ./...     # 纯逻辑 + native 转发的进程内 SSH 集成测试
+```
+
+交叉编译同样可行：`GOOS=windows GOARCH=amd64 go build ./cmd/agent`，不需要 CGO。
+native 模式走 Go 自己的 crypto/SSH 实现，不依赖 Win7 的 SChannel 或外部 OpenSSH。
+
+## 部署
+
+native 模式不再要求预装 Git：
+
+```
+scp dist\intranet-agent.exe  B:C:\ProgramData\intranet-agent\
+intranet-agent keygen
+intranet-agent init --portal https://intranet.example.com --agent-token <token>
+intranet-agent check
+intranet-agent install
+```
+
+external 回退时额外加 `--ssh-mode external --ssh-path "C:/Program Files/Git/usr/bin/ssh.exe"`。
+
+## 已验证
+
+- native 隧道：在进程内起一个最小 sshd（支持 `tcpip-forward` / `forwarded-tcpip`），
+  从 A 侧端口经隧道打通本机 HTTP，`Stop` 后端口释放；主机密钥不匹配会拒绝；TOFU 会落盘。
+- 旧流程：`keygen` → `init` → `check` → `run`；门户 → 隧道 → 内网全链路；
+  杀 agent 后隧道断开、A 上端口释放。
+- **A 真机上的 native 转发仍需在 Win7/B 机上线时实测一次**（算法、`restrict,port-forwarding`、
+  `GatewayPorts no`）。
+
+## 自动更新的行为
 
 1. 门户 `desired.agent` 里给出 `targetVersion` / `sha256` / `downloadPath`；
 2. 只在 `updateWindow`（默认 `02:00-05:00`）内执行，`"always"` 可关掉限制；
@@ -49,70 +162,7 @@ portal ──GET /api/agent/desired（长轮询）──▶ agent ──diff─�
 6. 连续两次没能换成新版本 → 自动回滚并再次退出 2。
 
 **注意**：exe 必须放在可写目录（`C:\ProgramData\intranet-agent\`），
-放 `Program Files` 下会因为无写权限而更新失败。新版本连 main 都跑不起来时，
-需人工把 `agent.prev.exe` 改名回 `intranet-agent.exe`（服务停止后操作）。
-
-### 已验证（本机 + 真机 A）
-
-- `keygen` → `init` → `check` → `run` 全流程；公钥经 portal 写进 A 的 authorized_keys
-- A 上出现 `127.0.0.1:20000` 监听，`curl` 打通到本机假上游
-- **门户 → 隧道 → 内网 全链路**：`Host: demo.example.com` 经 portal 反代到
-  A 的 `127.0.0.1:20000`，再由 ssh 隧道回到测试机，页面 Host 透传正确
-- 网页新增站点 → **150ms 内** agent 收到期望状态、起隧道（长轮询）
-- 杀掉 agent → Job Object 生效，ssh 子进程全部退出、A 上端口立即释放
-- **自动更新**：0.2.0 起在 175ms 内完成"登记 → 拉取 → 下载 6.6MB → 校验 → 替换 → 退出 2"；
-  `agent.prev.exe` / `update.state` 正确留下；新版启动后现场自动清理
-- **回滚**：构造 `pendingVersion` 不匹配的 state，第二次启动自动回滚（exe 与 prev 校验一致），
-  日志输出"更新未生效，已回滚，等待重启"
-
-## CLI（目标形态）
-
-```
-intranet-agent version                     打印版本
-intranet-agent keygen      [--out 路径]    生成 ed25519 密钥，打印可粘贴到 A 的公钥
-intranet-agent init        [flags]         写 agent.json（portal 地址 / token / sshPath / 密钥）
-intranet-agent check                       诊断：HTTPS、SSH 认证、端口绑定
-intranet-agent install                     注册并启动 Windows 服务
-intranet-agent uninstall                   停止并移除服务
-intranet-agent status                      打印各站点隧道状态
-intranet-agent logs        [-f]            查看本地日志
-intranet-agent rollback                    回滚到上一个版本
-intranet-agent run                         前台运行（调试用，服务内部也走这条）
-```
-
-## 目录
-
-```
-cmd/agent/             CLI 入口与子命令分发
-internal/config/       agent.json（%ProgramData%\intranet-agent）
-internal/identity/     MachineGuid → agentId
-internal/sshtunnel/    单条 ssh -R 子进程的启停与监督
-internal/portal/       门户 API 客户端（Access Service Token）
-internal/service/      Windows 服务外壳（golang.org/x/sys/windows/svc）
-```
-
-## 构建
-
-```bash
-make build        # 产出 dist/intranet-agent.exe（默认 amd64）
-make build386     # 32 位（老机器）
-make vet fmt
-```
-
-交叉编译同样可行：`GOOS=windows GOARCH=amd64 go build ./cmd/agent`，不需要 CGO。
-
-## 配置
-
-本地配置是 `C:\ProgramData\intranet-agentgent.json`，结构见 `agent.example.json`
-（复制后填真实值；该文件本身不进仓库）。
-
-## 部署（M2 完成后的目标形态）
-
-```
-scp dist\intranet-agent.exe   B:C:\ProgramData\intranet-agent\
-intranet-agent init --portal https://intranet.example.com --token <Access Service Token>
-intranet-agent install
-```
+放 `Program Files` 下会因为无写权限而更新失败。
 
 ## License
 
