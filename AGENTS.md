@@ -109,6 +109,11 @@ internal/console/    控制台：UTF-8 代码页、自提权、问答、等回�
 - Windows 上 `os.Chmod` 只映射只读位，单测里别断言 0600（`runtime.GOOS` 判断）。
 - 公钥优先读 `.pub`；没有就在进程内用 `keyfile.DerivePublic` 从私钥推导，
   **不要再调 `ssh-keygen -y`**（服务以 SYSTEM 运行，PATH 里不一定有 Git）。
+- **控制台不要用 `SetConsoleOutputCP(65001)`**：Win7 中文版默认光栅字体下切 65001 会
+  **整屏不渲染**（窗口空白、程序其实在等输入，实测踩过）。现在 `console.Stdout()` 用
+  `WriteConsoleW`（UTF-8 → UTF-16）直接写 Unicode，既不改用户控制台设置，也不依赖字体。
+- **`setup` 一开始就写 `install.log`**（数据目录，不可写时退 `%TEMP%`）：双击后窗口空白、
+  UAC 交接失败这类问题，只能靠这份日志留证据（记录 admin/交互/argv/每一步）。
 - **克隆镜像**会让多台机器共享同一 `MachineGuid` → agentId 撞车；门户返回 409 时提示用
   `--agent-id` 指定唯一名字，不要自动重试。
 - 日志文件超过 5MB 会轮转成 `.1`（只留一份）；`logs -f` 是轮询实现，不依赖任何库。
