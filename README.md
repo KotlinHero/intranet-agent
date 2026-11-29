@@ -85,6 +85,9 @@ ssh -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 ...
 ## CLI
 
 ```
+intranet-agent                       无参数/双击 = 交互式安装（等同于 setup）
+intranet-agent setup       [--portal URL] [--agent-token T] [--dir 目录]
+                           [--force] [--yes] [--skip-probe]
 intranet-agent version
 intranet-agent keygen      [--out 路径]
 intranet-agent init        --portal URL [--agent-token T] [--ssh-mode native|external]
@@ -106,6 +109,8 @@ intranet-agent run         前台运行（调试用，服务内部也走这条�
 ```
 cmd/agent/             CLI 入口与子命令分发
 internal/config/       agent.json（原子写）
+internal/installer/    一键安装：幂等的 5 步（密钥→复制自身→配置→诊断→服务）
+internal/console/      控制台：UTF-8 代码页、自提权、问答、等回车
 internal/identity/     MachineGuid → agentId
 internal/keyfile/      私钥解析 / 公钥推导（进程内）
 internal/sshtunnel/    native（x/crypto/ssh）+ external（ssh.exe）两种实现
@@ -120,28 +125,46 @@ internal/service/      x/sys/windows/svc 外壳
 ## 构建
 
 ```bash
-make build        # dist/intranet-agent.exe（windows/amd64）
-make build386     # 32 位（老机器）
+PORTAL=https://intranet.example.com make build     # dist/intranet-agent.exe（amd64）
+PORTAL=https://intranet.example.com make build386  # 32 位（老机器）
 make vet fmt
 go test ./...     # 纯逻辑 + native 转发的进程内 SSH 集成测试
 ```
 
+`PORTAL` 会以 `-X main.defaultPortal=` 编进二进制，安装时作为默认门户地址（回车即用）；
+不传也能跑，只是会多问一次。
+
 交叉编译同样可行：`GOOS=windows GOARCH=amd64 go build ./cmd/agent`，不需要 CGO。
 native 模式走 Go 自己的 crypto/SSH 实现，不依赖 Win7 的 SChannel 或外部 OpenSSH。
 
-## 部署
+## 部署（一键）
 
-native 模式不再要求预装 Git：
+**产物就是安装器**：agent 是控制台子系统程序，双击即弹终端。门户登录后的 `/agent` 页面
+（`intranet-portal` 仓库）直接下发这个 exe —— 与自动更新用的是同一个文件，不存在版本漂移。
 
 ```
-scp dist\intranet-agent.exe  B:C:\ProgramData\intranet-agent\
-intranet-agent keygen
-intranet-agent init --portal https://intranet.example.com --agent-token <token>
-intranet-agent check
-intranet-agent install
+双击 intranet-agent.exe
+  → [非管理员] 用 runas 重新拉起自己（UAC）
+  → 问三项：门户地址（默认由 PORTAL 编入）、AGENT_TOKEN、数据目录
+  → [1/5] 生成 ed25519 密钥（已存在则保留）
+  → [2/5] 复制自身到 %ProgramData%\intranet-agent（服务必须从这里运行）
+  → [3/5] 写 agent.json（保留 agentId 与已配置的字段）
+  → [4/5] 诊断：拉期望状态 + SSH 握手 + 申请转发端口（失败不阻塞安装）
+  → [5/5] 注册/重启 Windows 服务
+  → 按回车关闭窗口
+```
+
+每一步都幂等，重跑只会更新变化的部分 —— "改令牌 / 换门户 / 升级版本"都是同一个动作。
+脚本里无交互安装：
+
+```bat
+intranet-agent.exe setup --portal https://intranet.example.com --agent-token <T> --yes
 ```
 
 external 回退时额外加 `--ssh-mode external --ssh-path "C:/Program Files/Git/usr/bin/ssh.exe"`。
+
+仍然可以手工分步（`keygen` → `init` → `check` → `install`），但 `setup` 覆盖同样的能力，
+且不会因为"已经装过"而报错。
 
 ## 已验证
 

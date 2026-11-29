@@ -6,13 +6,51 @@
 package keyfile
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"golang.org/x/crypto/ssh"
 )
+
+// Generate 生成一把 ed25519 私钥（OpenSSH 格式）并写入 path，同时写 path.pub。
+// 返回一行 OpenSSH 公钥（不含换行）。目标文件已存在则报错，不静默覆盖。
+func Generate(path string) (string, error) {
+	if _, err := os.Stat(path); err == nil {
+		return "", fmt.Errorf("%s 已存在，先备份再删除", path)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", err
+	}
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return "", err
+	}
+
+	// OpenSSH 私钥格式：Win7 上 Git Bash 的 ssh.exe 能直接读（external 回退模式）。
+	block, err := ssh.MarshalPrivateKey(priv, "intranet-agent")
+	if err != nil {
+		return "", fmt.Errorf("序列化私钥失败: %w", err)
+	}
+	if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+		return "", err
+	}
+
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		return "", err
+	}
+	authorized := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+	// .pub 只是方便人工查看，写失败不影响私钥可用。
+	_ = os.WriteFile(path+".pub", []byte(authorized+"\n"), 0o644)
+	return authorized, nil
+}
 
 // DerivePublic 读取私钥并返回一行 OpenSSH 公钥（不含换行）。
 func DerivePublic(path string) (string, error) {
