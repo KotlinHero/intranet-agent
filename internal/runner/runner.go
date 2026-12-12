@@ -114,6 +114,11 @@ func Run(ctx context.Context, o Options) error {
 		SSHPath:        cfg.SSHPath,
 		KeyPath:        cfg.SSHKeyPath,
 		KnownHostsPath: cfg.KnownHostsPath,
+		// 站点侧压缩：gzip 发生在数据进隧道之前（隧道是瓶颈）。
+		Compress: cfg.CompressEnabled(),
+		Logf: func(format string, args ...interface{}) {
+			log.Debug(fmt.Sprintf(format, args...))
+		},
 	}
 	rec := reconcile.New(base, o.Starter, o.HealthyAfter)
 	rec.OnChange = func(st reconcile.Status) {

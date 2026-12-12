@@ -40,6 +40,12 @@ type Spec struct {
 	SSHPath        string // external：C:/Program Files/Git/usr/bin/ssh.exe
 	KeyPath        string
 	KnownHostsPath string // native/external 共用；由 portal 下发后写入，避免 TOFU
+
+	// Compress 打开站点侧 HTTP 压缩：把转发目标改成进程内的 compressproxy，
+	// 让 gzip 发生在数据进入 SSH 之前（B 的上行才是真正的瓶颈）。启动失败自动回退直连。
+	Compress bool
+	// Logf 可选：压缩决策 / 上游错误 / 回退原因（调用方按 debug 级别接日志）。
+	Logf func(format string, args ...interface{})
 }
 
 // Proc 是一条已启动的隧道。reconcile 只依赖这两个方法。

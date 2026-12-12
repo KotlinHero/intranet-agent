@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/KotlinHero/intranet-agent/internal/compressproxy"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
@@ -25,13 +26,15 @@ import (
 type nativeTunnel struct {
 	client *ssh.Client
 	ln     net.Listener
+	proxy  *compressproxy.Proxy // 站点侧压缩代理；nil 表示直连
 
 	cancel context.CancelFunc
 	done   chan struct{}
 	once   sync.Once
 	wg     sync.WaitGroup
 
-	err error // 由 client.Wait 的 goroutine 写，done 关闭后读
+	proxyOnce sync.Once
+	err       error // 由 client.Wait 的 goroutine 写，done 关闭后读
 }
 
 func startNative(ctx context.Context, s Spec) (*nativeTunnel, error) {
@@ -40,9 +43,28 @@ func startNative(ctx context.Context, s Spec) (*nativeTunnel, error) {
 		return nil, err
 	}
 
+	// 站点侧压缩：先起一个只监听回环的 HTTP 反代，把 ssh -R 的转发目标指向它。
+	// 失败不致命 —— 退回直连，站点照常可用，只是不省字节（Logf 里能看到原因）。
+	dialTarget := s.Target
+	var cp *compressproxy.Proxy
+	if s.Compress {
+		p, perr := compressproxy.New(s.Target, compressproxy.Options{Logf: s.Logf})
+		if perr != nil {
+			if s.Logf != nil {
+				s.Logf("站点压缩代理启动失败，回退直连: %v", perr)
+			}
+		} else {
+			cp = p
+			dialTarget = p.Addr()
+		}
+	}
+
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(s.LocalPort))
 	ln, err := client.Listen("tcp", addr)
 	if err != nil {
+		if cp != nil {
+			_ = cp.Close()
+		}
 		_ = client.Close()
 		return nil, fmt.Errorf("A 上绑定 %s 失败: %w", addr, err)
 	}
@@ -51,6 +73,7 @@ func startNative(ctx context.Context, s Spec) (*nativeTunnel, error) {
 	t := &nativeTunnel{
 		client: client,
 		ln:     ln,
+		proxy:  cp,
 		cancel: cancel,
 		done:   make(chan struct{}),
 	}
@@ -58,7 +81,8 @@ func startNative(ctx context.Context, s Spec) (*nativeTunnel, error) {
 	t.wg.Add(1)
 	go func() {
 		defer t.wg.Done()
-		t.accept(tctx, s.Target)
+		defer t.closeProxy()
+		t.accept(tctx, dialTarget)
 	}()
 	t.wg.Add(1)
 	go func() {
@@ -67,6 +91,7 @@ func startNative(ctx context.Context, s Spec) (*nativeTunnel, error) {
 	}()
 	go func() {
 		t.err = client.Wait()
+		t.closeProxy()
 		close(t.done)
 	}()
 
@@ -256,6 +281,14 @@ func closeWrite(c net.Conn) {
 	}
 }
 
+// closeProxy 关掉压缩代理（可重复调用）。
+func (t *nativeTunnel) closeProxy() {
+	if t.proxy == nil {
+		return
+	}
+	t.proxyOnce.Do(func() { _ = t.proxy.Close() })
+}
+
 func (t *nativeTunnel) keepalive() {
 	tick := time.NewTicker(15 * time.Second)
 	defer tick.Stop()
@@ -306,6 +339,7 @@ func (t *nativeTunnel) Stop(timeout time.Duration) error {
 		t.cancel()
 		_ = t.client.Close()
 		_ = t.ln.Close()
+		t.closeProxy()
 	})
 
 	wait := make(chan struct{})

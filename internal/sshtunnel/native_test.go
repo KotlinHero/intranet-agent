@@ -1,6 +1,7 @@
 package sshtunnel
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -420,5 +421,124 @@ func TestProbeNative(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("Probe: %v", err)
+	}
+}
+
+// TestNativeTunnelCompressesText 验证压缩接在隧道之前：
+// ssh -R 的转发目标应该是进程内的 compressproxy，而不是内网 target。
+func TestNativeTunnelCompressesText(t *testing.T) {
+	server := startTestSSHServer(t)
+	host, port := splitHostPort(t, server.addr)
+
+	dir := t.TempDir()
+	keyPath, _ := writeTestKey(t, dir)
+	knownHostsPath := filepath.Join(dir, "known_hosts")
+	writeKnownHosts(t, knownHostsPath, server.addr, server.hostKey)
+
+	payload := strings.Repeat("function ext(){return 1}\n", 240) // ~5KB 文本
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "demo.example.com" {
+			t.Errorf("上游收到的 Host = %q", r.Host)
+		}
+		// 模拟老 Tomcat：.js 按 application/octet-stream 发，且不压缩。
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		_, _ = io.WriteString(w, payload)
+	}))
+	defer target.Close()
+
+	localPort := freePort(t)
+	tun, err := startNative(context.Background(), Spec{
+		LocalPort:      localPort,
+		Target:         target.Listener.Addr().String(),
+		Uplink:         Uplink{User: "tunnel", Host: host, Port: port},
+		Mode:           "native",
+		KeyPath:        keyPath,
+		KnownHostsPath: knownHostsPath,
+		Compress:       true,
+	})
+	if err != nil {
+		t.Fatalf("startNative: %v", err)
+	}
+	defer func() { _ = tun.Stop(3 * time.Second) }()
+
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/app/ext-all.js", localPort), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "demo.example.com"
+	req.Header.Set("Accept-Encoding", "gzip")
+
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableCompression: true}}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("经隧道请求: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if got := resp.Header.Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("Content-Encoding = %q，期望 gzip（压缩没接上？）", got)
+	}
+	zr, err := gzip.NewReader(resp.Body)
+	if err != nil {
+		t.Fatalf("响应不是合法 gzip: %v", err)
+	}
+	defer zr.Close()
+	body, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("解压失败: %v", err)
+	}
+	if string(body) != payload {
+		t.Fatalf("内容不一致（%d vs %d 字节）", len(body), len(payload))
+	}
+}
+
+// TestNativeTunnelCompressOffKeepsRaw 保证关掉开关时仍是原始字节。
+func TestNativeTunnelCompressOffKeepsRaw(t *testing.T) {
+	server := startTestSSHServer(t)
+	host, port := splitHostPort(t, server.addr)
+
+	dir := t.TempDir()
+	keyPath, _ := writeTestKey(t, dir)
+	knownHostsPath := filepath.Join(dir, "known_hosts")
+	writeKnownHosts(t, knownHostsPath, server.addr, server.hostKey)
+
+	payload := strings.Repeat("body{margin:0}\n", 300)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/css")
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		_, _ = io.WriteString(w, payload)
+	}))
+	defer target.Close()
+
+	localPort := freePort(t)
+	tun, err := startNative(context.Background(), Spec{
+		LocalPort:      localPort,
+		Target:         target.Listener.Addr().String(),
+		Uplink:         Uplink{User: "tunnel", Host: host, Port: port},
+		Mode:           "native",
+		KeyPath:        keyPath,
+		KnownHostsPath: knownHostsPath,
+		Compress:       false,
+	})
+	if err != nil {
+		t.Fatalf("startNative: %v", err)
+	}
+	defer func() { _ = tun.Stop(3 * time.Second) }()
+
+	req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/app/main.css", localPort), nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableCompression: true}}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.Header.Get("Content-Encoding") != "" {
+		t.Fatalf("Compress=false 时不该压缩，得到 %q", resp.Header.Get("Content-Encoding"))
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != payload {
+		t.Fatalf("内容不一致（%d vs %d 字节）", len(body), len(payload))
 	}
 }

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/KotlinHero/intranet-agent/internal/compressproxy"
 )
 
 // strictHostKeySetting 决定主机密钥校验策略。
@@ -68,6 +70,7 @@ type Running struct {
 	done    chan struct{}
 	waitErr error
 	stderr  *tailBuffer
+	proxy   *compressproxy.Proxy // 站点侧压缩代理；nil 表示直连
 }
 
 // tailBuffer 只保留最近 2KB 输出，用来把 ssh 的错误原因带回给上层。
@@ -99,6 +102,22 @@ func startExternal(ctx context.Context, s Spec) (*Running, error) {
 	if strings.TrimSpace(s.SSHPath) == "" {
 		return nil, fmt.Errorf("external 模式需要 sshPath")
 	}
+
+	// 与 native 一致：把转发目标换成进程内的压缩代理，让 gzip 发生在隧道之前。
+	// 失败不致命，退回直连。
+	var cp *compressproxy.Proxy
+	if s.Compress {
+		p, perr := compressproxy.New(s.Target, compressproxy.Options{Logf: s.Logf})
+		if perr != nil {
+			if s.Logf != nil {
+				s.Logf("站点压缩代理启动失败，回退直连: %v", perr)
+			}
+		} else {
+			cp = p
+			s.Target = p.Addr()
+		}
+	}
+
 	cmd := exec.CommandContext(ctx, s.SSHPath, s.Args()...)
 	cmd.SysProcAttr = sysProcAttr()
 
@@ -107,16 +126,22 @@ func startExternal(ctx context.Context, s Spec) (*Running, error) {
 	cmd.Stderr = buf // 保留末尾输出，退出时用于定位（认证失败 / 端口被占 / 网络不可达）
 
 	if err := cmd.Start(); err != nil {
+		if cp != nil {
+			_ = cp.Close()
+		}
 		return nil, fmt.Errorf("启动 ssh 失败: %w", err)
 	}
 	assignToJob(cmd.Process.Pid)
 
 	r := &Running{
 		Slug: s.Slug, LocalPort: s.LocalPort, Cmd: cmd, StartedAt: time.Now(),
-		done: make(chan struct{}), stderr: buf,
+		done: make(chan struct{}), stderr: buf, proxy: cp,
 	}
 	go func() {
 		r.waitErr = cmd.Wait()
+		if r.proxy != nil {
+			_ = r.proxy.Close()
+		}
 		close(r.done)
 	}()
 	return r, nil
@@ -151,6 +176,9 @@ func (r *Running) Stop(timeout time.Duration) error {
 		return nil
 	}
 	_ = r.Cmd.Process.Kill()
+	if r.proxy != nil {
+		_ = r.proxy.Close()
+	}
 
 	select {
 	case <-r.done:
