@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -65,6 +66,7 @@ func Run(ctx context.Context, o Options) error {
 	}
 
 	client := portal.New(cfg.Portal, cfg.AccessClientID, cfg.AccessClientSecret, cfg.AgentToken)
+	client.AgentID = cfg.AgentID // 门户靠它把手动更新只发给这台机器
 	if o.Fetcher == nil {
 		o.Fetcher = client.Download
 	}
@@ -114,6 +116,11 @@ func Run(ctx context.Context, o Options) error {
 		SSHPath:        cfg.SSHPath,
 		KeyPath:        cfg.SSHKeyPath,
 		KnownHostsPath: cfg.KnownHostsPath,
+		// 站点侧压缩：gzip 发生在数据进隧道之前（隧道是瓶颈）。
+		Compress: cfg.CompressEnabled(),
+		Logf: func(format string, args ...interface{}) {
+			log.Debug(fmt.Sprintf(format, args...))
+		},
 	}
 	rec := reconcile.New(base, o.Starter, o.HealthyAfter)
 	rec.OnChange = func(st reconcile.Status) {
@@ -202,6 +209,7 @@ func maybeUpdate(ctx context.Context, o Options, cfg *config.Config, in *portal.
 		DownloadPath:  in.DownloadPath,
 		SHA256:        in.SHA256,
 		Size:          in.Size,
+		Force:         in.Force,
 	}
 	if !update.ShouldUpdate(o.Version, d) {
 		return false, nil
@@ -301,6 +309,7 @@ func statusOf(cfg *config.Config, version string, rec *reconcile.Reconciler) por
 	rep := portal.StatusReport{
 		AgentID:      cfg.AgentID,
 		AgentVersion: version,
+		Arch:         runtime.GOARCH,
 		SSHOK:        rec.Running() > 0 || len(sites) == 0,
 	}
 	for _, s := range sites {

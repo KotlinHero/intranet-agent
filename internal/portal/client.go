@@ -25,6 +25,9 @@ type Client struct {
 	ClientID string // CF-Access-Client-Id
 	Secret   string // CF-Access-Client-Secret
 	AgentTok string // X-Agent-Token（可选，纵深防御）
+	// AgentID 随 desired 一起上报：门户靠它把"网页上点的手动更新"只发给这台机器，
+	// 并根据 arch 选对 32/64 位安装包。为空时保持旧行为（门户按未知处理）。
+	AgentID string
 
 	HTTP *http.Client
 }
@@ -55,13 +58,15 @@ type Uplink struct {
 	HostKeys []string `json:"hostKeys,omitempty"` // A 的 host key，写 known_hosts 用
 }
 
-// AgentUpdate 是自动更新指令。
+// AgentUpdate 是更新指令。
 type AgentUpdate struct {
 	TargetVersion string `json:"targetVersion"` // 具体版本 / hold
 	MinSupported  string `json:"minSupported"`
 	DownloadPath  string `json:"downloadPath"`
 	SHA256        string `json:"sha256"`
 	Size          int64  `json:"size"`
+	// Force 表示运维在网页上手动点的更新：跳过维护窗口立即执行。
+	Force bool `json:"force,omitempty"`
 }
 
 // Desired 是期望状态。
@@ -84,6 +89,7 @@ type SiteStatus struct {
 type StatusReport struct {
 	AgentID      string       `json:"agentId"`
 	AgentVersion string       `json:"agentVersion"`
+	Arch         string       `json:"arch,omitempty"` // runtime.GOARCH，门户按它选更新包
 	SSHOK        bool         `json:"sshOk"`
 	Sites        []SiteStatus `json:"sites"`
 }
@@ -95,6 +101,9 @@ func (c *Client) Desired(ctx context.Context, revision int64, wait time.Duration
 	q.Set("revision", strconv.FormatInt(revision, 10))
 	// 必须带架构：门户默认 amd64，32 位机会下错更新包。
 	q.Set("arch", runtime.GOARCH)
+	if c.AgentID != "" {
+		q.Set("agentId", c.AgentID)
+	}
 	if wait > 0 {
 		q.Set("wait", wait.String())
 	}

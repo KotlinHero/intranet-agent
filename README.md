@@ -37,6 +37,7 @@ portal ──GET /api/agent/desired（长轮询）──▶ agent ──diff─�
 | `check` / `status` 诊断（含真实 SSH 探测） | ✅ |
 | 自动更新（下载→sha256→改名替换→退出2→SCM 拉起，失败两次回滚） | ✅ |
 | `logs`（含 -f 跟踪）/ `rollback` | ✅ |
+| 站点侧响应压缩（隧道前 gzip，隧道提速 2–5x） | ✅ 默认开 |
 
 ## SSH 实现：native（默认）vs external
 
@@ -82,6 +83,26 @@ ssh -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 ...
 - native 缺省 `knownHostsPath = <配置目录>/known_hosts`。
 - `sshPath` 在 native 下忽略。
 
+## 站点侧压缩：gzip 发生在进隧道之前
+
+隧道是整条链路唯一的瓶颈（B 的上行实测 12–76 KB/s），而门户在隧道另一端，它的
+gzip 只能压 `A→浏览器` 那一段。所以两种隧道默认都会先在 B 上起一个只监听
+`127.0.0.1` 的 HTTP 反代（`internal/compressproxy`），把 `ssh -R` 的转发目标指向它：
+
+```
+A:20011 ──SSH──▶ 127.0.0.1:<随机端口>（compressproxy）──▶ <target>
+```
+
+- 只压「客户端接受 gzip + 200 + 文本类 MIME/扩展名 + 无 Content-Encoding + 无 Range」的
+  响应；101 升级、`text/event-stream`、`no-transform`、已压缩、小于 1 KB 的一律原样透传。
+- 删 `Content-Length`、加 `Vary: Accept-Encoding`，其余头（含 `Location`）不动；
+  `Host` 原样透传 —— 老 Tomcat 靠它生成绝对跳转。
+- 代理启动失败不致命：自动回退直连，站点照常可用（日志里能看到原因）。
+- 关闭：`agent.json` 里 `"compress": "off"`（也认 `false`），重启服务生效。
+
+实测压缩比：`font-awesome.css` 39 745 → 7 508 B，`ext-all.js` 717 499 → 约 190–200 KB。
+门户 / Caddy 不需要任何改动：它们看到的是标准的 `Content-Encoding: gzip`。
+
 ## CLI
 
 ```
@@ -114,6 +135,7 @@ internal/console/      控制台：UTF-8 代码页、自提权、问答、等回
 internal/identity/     MachineGuid → agentId
 internal/keyfile/      私钥解析 / 公钥推导（进程内）
 internal/sshtunnel/    native（x/crypto/ssh）+ external（ssh.exe）两种实现
+internal/compressproxy/ 站点侧 HTTP 反代：响应先 gzip 再进隧道（只监听回环）
 internal/reconcile/    每站点一个 supervisor：退避重启、3s 健康判定
 internal/portal/       门户客户端（desired / status / register / download）
 internal/runner/       主循环：登记 → 拉期望 → 收敛 → 上报；写 known_hosts
@@ -198,6 +220,10 @@ external 回退时额外加 `--ssh-mode external --ssh-path "C:/Program Files/Gi
   从 A 侧端口经隧道打通本机 HTTP，`Stop` 后端口释放；主机密钥不匹配会拒绝；TOFU 会落盘。
 - 旧流程：`keygen` → `init` → `check` → `run`；门户 → 隧道 → 内网全链路；
   杀 agent 后隧道断开、A 上端口释放。
+- 站点侧压缩：进程内 sshd + 假上游，验证"经隧道取回的是 gzip、解压等于原文"、
+  `Host` 透传、`compress: off` 时保持原字节；压缩层覆盖 Range/HEAD/SSE/304/
+  `no-transform`/已压缩/小响应与流式刷新。
+- **B 机（Win7）上的真实压缩效果需要用真机验证一次**（CPU、老应用的异常响应）。
 - **A 真机上的 native 转发仍需在 Win7/B 机上线时实测一次**（算法、`restrict,port-forwarding`、
   `GatewayPorts no`）。
 
@@ -209,6 +235,10 @@ external 回退时额外加 `--ssh-mode external --ssh-path "C:/Program Files/Gi
 4. 当前 exe 改名为 `agent.prev.exe` → 新文件写回原路径 → 写 `update.state` → **退出码 2**；
 5. `install` 时配好的 SCM 恢复策略用新 exe 拉起；新版本启动时清理 `agent.prev.exe`；
 6. 连续两次没能换成新版本 → 自动回滚并再次退出 2。
+
+**手动更新**：门户 `/agent` 页面上的「立即更新」走同一条流程，只是 `desired.agent` 里多一个
+`"force": true` —— agent 跳过 `updateWindow` 立即执行。门户按本机上报的 `arch` 选包，
+所以 `desired` 会带 `agentId`、`status` 会带 `arch`；版本追平后门户自动清掉请求。
 
 **注意**：exe 必须放在可写目录（`C:\ProgramData\intranet-agent\`），
 放 `Program Files` 下会因为无写权限而更新失败。

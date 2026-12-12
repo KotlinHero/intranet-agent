@@ -77,6 +77,7 @@ func cmdCheck(args []string) error {
 
 	fmt.Println("门户")
 	client := portal.New(cfg.Portal, cfg.AccessClientID, cfg.AccessClientSecret, cfg.AgentToken)
+	client.AgentID = cfg.AgentID
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 

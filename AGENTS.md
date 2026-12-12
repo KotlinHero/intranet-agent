@@ -51,6 +51,7 @@ internal/config/     agent.json（原子写，只存机器级配置）
 internal/identity/   MachineGuid → 8 位 agentId；Fingerprint 识别克隆镜像
 internal/keyfile/    私钥解析 + 公钥推导（去掉 ssh-keygen 依赖）
 internal/sshtunnel/  native：x/crypto/ssh 的 tcpip-forward；external：ssh.exe 子进程
+internal/compressproxy/ 站点侧 HTTP 反代：响应 gzip 之后才进隧道（只监听回环，默认开）
 internal/reconcile/  每站点一个 supervisor：退避重启、3s 健康判定、状态回调
 internal/portal/     门户客户端（desired 长轮询 / status / register / download）
 internal/runner/     主循环：登记 → 拉期望 → 写 known_hosts → 收敛 → 上报
@@ -83,6 +84,16 @@ internal/console/    控制台：UTF-8 代码页、自提权、问答、等回�
 9. **回滚判据**：`pendingVersion != 当前版本` 计一次 attempt，两次就回滚。
    `ReconcileOnStart` 必须在**加载配置之前**调用（新版本连配置都解析不了也要能计一次失败）。
 10. **零入站**：agent 不监听任何端口，只出站到 `portal:443` 和 `A:22`。
+
+11. **`desired` 必须带 `agentId`、`status` 必须带 `arch`**：门户靠这两个字段把手动更新
+    只发给这台机器、并按架构选包。少 `agentId` 只是暂时用不上按钮；**架构猜错会让 agent
+    起不来**（回滚逻辑在新 exe 里，跑不到）。`force` 只跳过维护窗口，不跳过 sha256。
+    `compressproxy` 只绑 `127.0.0.1` 的随机端口，由本机隧道反代访问，不算入站。
+
+11. **压缩必须发生在隧道之前**：门户/Caddy 的 gzip 只压 `A→浏览器`，隧道里仍是原字节。
+    所以 `ssh -R` 的转发目标默认换成本地 `compressproxy`；只压文本类 200，
+    `Range`/`SSE`/`101`/已压缩/`no-transform` 一律透传，**`Host` 必须原样保留**
+    （Tomcat 靠它生成 302）。要关就改 `agent.json` 的 `"compress": "off"`，不要删代理代码。
 
 ### external 回退模式额外规则
 
@@ -129,6 +140,9 @@ internal/console/    控制台：UTF-8 代码页、自提权、问答、等回�
 
 - `internal/sshtunnel`：native 必须覆盖"经隧道打通 HTTP、Stop 后端口释放、host key
   不匹配拒绝、TOFU 落盘、Probe 成功"。external 不依赖真实 ssh 的纯逻辑测试。
+- `internal/compressproxy`：压缩/不压（不收 gzip、q=0、<1KB、Range、HEAD、SSE、304、
+  `no-transform`、已压缩）、`Host` 透传、上游不可达 502、压缩后仍逐块流式，
+  以及"经隧道取回 gzip、解压等于原文"的集成用例。
 - `internal/reconcile`：用假 `Starter`/`Proc` 覆盖启动、参数变化重建、异常退出退避、
   `StopAll`；不要依赖真实 ssh。
 - `internal/update`：覆盖版本比较、时间窗（含跨零点）、checksum 不符不改 exe、
