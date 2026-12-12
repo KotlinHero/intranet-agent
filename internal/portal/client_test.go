@@ -9,9 +9,10 @@ import (
 )
 
 func TestDesiredSendsArchAndDecodesHostKeys(t *testing.T) {
-	var gotArch, gotToken string
+	var gotArch, gotToken, gotAgentID string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotArch = r.URL.Query().Get("arch")
+		gotAgentID = r.URL.Query().Get("agentId")
 		gotToken = r.Header.Get("X-Agent-Token")
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
@@ -24,6 +25,7 @@ func TestDesiredSendsArchAndDecodesHostKeys(t *testing.T) {
 	defer srv.Close()
 
 	c := New(srv.URL, "", "", "secret")
+	c.AgentID = "3f9c21ab"
 	d, err := c.Desired(context.Background(), 0, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -33,6 +35,9 @@ func TestDesiredSendsArchAndDecodesHostKeys(t *testing.T) {
 	}
 	if gotToken != "secret" {
 		t.Fatalf("X-Agent-Token = %q", gotToken)
+	}
+	if gotAgentID != "3f9c21ab" {
+		t.Fatalf("agentId = %q，期望 3f9c21ab", gotAgentID)
 	}
 	if len(d.Uplink.HostKeys) != 1 || d.Uplink.HostKeys[0] != "ssh-ed25519 AAAA test@a" {
 		t.Fatalf("hostKeys = %v", d.Uplink.HostKeys)

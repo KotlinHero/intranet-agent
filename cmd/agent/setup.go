@@ -189,6 +189,7 @@ func openInstallLog(dir string) (*os.File, string, func()) {
 // 失败不阻塞安装，只把原因带回去。
 func probePortal(ctx context.Context, cfg *config.Config) (string, error) {
 	client := portal.New(cfg.Portal, cfg.AccessClientID, cfg.AccessClientSecret, cfg.AgentToken)
+	client.AgentID = cfg.AgentID // 顺手让门户记下本机架构（网页"立即更新"要用）
 
 	// 先把公钥登记到门户：门户会把它写进 A 的 authorized_keys（tunnel 账号）。
 	// 这一步必须在 SSH 探测之前 —— 首次安装时 A 还不认识这把密钥，

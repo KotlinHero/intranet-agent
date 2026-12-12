@@ -236,6 +236,10 @@ external 回退时额外加 `--ssh-mode external --ssh-path "C:/Program Files/Gi
 5. `install` 时配好的 SCM 恢复策略用新 exe 拉起；新版本启动时清理 `agent.prev.exe`；
 6. 连续两次没能换成新版本 → 自动回滚并再次退出 2。
 
+**手动更新**：门户 `/agent` 页面上的「立即更新」走同一条流程，只是 `desired.agent` 里多一个
+`"force": true` —— agent 跳过 `updateWindow` 立即执行。门户按本机上报的 `arch` 选包，
+所以 `desired` 会带 `agentId`、`status` 会带 `arch`；版本追平后门户自动清掉请求。
+
 **注意**：exe 必须放在可写目录（`C:\ProgramData\intranet-agent\`），
 放 `Program Files` 下会因为无写权限而更新失败。
 

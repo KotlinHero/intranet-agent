@@ -222,3 +222,49 @@ func TestManualRollback(t *testing.T) {
 		t.Fatalf("应回滚为旧内容，实际 %q", got)
 	}
 }
+
+// 网页上手动点的更新（Force）必须跳过维护窗口。
+func TestApplyForceSkipsWindow(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "agent.exe")
+	if err := os.WriteFile(exe, []byte("OLD"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newBody := []byte("NEW-FORCED")
+	srv, sum := fakePortal(t, newBody)
+
+	// "00:00-00:00" 在任何时刻都不在窗口内。
+	o := Options{DataDir: dir, CurrentExe: exe, Version: "0.2.0", Window: "00:00-00:00", BaseURL: srv.URL}
+	err := Apply(context.Background(), o, Desire{
+		TargetVersion: "0.3.0", DownloadPath: "/api/agent/v1/binary",
+		SHA256: sum, Size: int64(len(newBody)), Force: true,
+	}, t.Logf)
+	if err != ErrNeedRestart {
+		t.Fatalf("Force 更新应无视窗口执行，得到 %v", err)
+	}
+	got, err := os.ReadFile(exe)
+	if err != nil || string(got) != string(newBody) {
+		t.Fatalf("exe 未被替换: %q err=%v", got, err)
+	}
+}
+
+// 非 Force 时窗口外必须原样不动（与上面形成对照）。
+func TestApplySkipsOutsideWindow(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "agent.exe")
+	if err := os.WriteFile(exe, []byte("OLD"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv, sum := fakePortal(t, []byte("NEW"))
+
+	o := Options{DataDir: dir, CurrentExe: exe, Version: "0.2.0", Window: "00:00-00:00", BaseURL: srv.URL}
+	if err := Apply(context.Background(), o, Desire{
+		TargetVersion: "0.3.0", DownloadPath: "/api/agent/v1/binary", SHA256: sum,
+	}, t.Logf); err != nil {
+		t.Fatalf("窗口外应静默跳过，得到 %v", err)
+	}
+	got, _ := os.ReadFile(exe)
+	if string(got) != "OLD" {
+		t.Fatalf("窗口外不应改动 exe: %q", got)
+	}
+}

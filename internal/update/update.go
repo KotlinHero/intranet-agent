@@ -36,6 +36,8 @@ type Desire struct {
 	DownloadPath  string `json:"downloadPath"`
 	SHA256        string `json:"sha256"`
 	Size          int64  `json:"size"`
+	// Force 是运维在网页上手动点的更新：跳过维护窗口，立即执行。
+	Force bool `json:"force,omitempty"`
 }
 
 // Options 是更新的运行参数。
@@ -214,7 +216,8 @@ func Apply(ctx context.Context, o Options, d Desire, logf func(string, ...any)) 
 	if !ShouldUpdate(o.Version, &d) {
 		return nil
 	}
-	if !InWindow(time.Now(), o.Window) {
+	// 手动更新（Force）不看维护窗口：运维既然点了按钮，就是要现在换。
+	if !d.Force && !InWindow(time.Now(), o.Window) {
 		logf("不在更新窗口内，跳过（窗口 %s）", o.Window)
 		return nil
 	}
